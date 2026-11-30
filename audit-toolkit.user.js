@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.2
+// @version      5.0.3
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -22,7 +22,7 @@
   if (!S) { console.error('[rcpi-audit] RCPIShared not loaded — check @require'); return; }
 
   // ─── VIEW TOOLBAR BUTTONS ───────────────────────────────────────────
-  // Edit and Open in new tab, beside Add Existing / Create New. The toolbar
+  // Edit and Open in new tab, left of Add Existing / Create New. The toolbar
   // lives in the smart-curriculum iframe, so this runs from the top window
   // (before the view-path check, which excludes /topics/ URLs on top) and
   // polls because D2L re-renders and routes without reloading.
@@ -31,16 +31,18 @@
     const frame = Array.from(document.querySelectorAll('iframe'))
       .find(f => /smart-curriculum/i.test(f.getAttribute('src') || ''));
     const doc = frame && frame.contentDocument;
-    const anchor = doc && doc.querySelector('d2l-button.create-new-btn');
+    const anchor = doc && doc.querySelector('d2l-button.add-existing-btn');
     if (!anchor || anchor.parentNode.querySelector('.rcpi-view-btn')) return;
 
     const make = (label, onClick) => {
-      const b = doc.createElement('d2l-button');
+      const b = doc.createElement('button');
       b.className = 'rcpi-view-btn';
-      b.setAttribute('type', 'button');
+      b.type = 'button';
       b.title = label;
       b.textContent = label;
-      b.style.marginInlineStart = '6px';
+      b.style.cssText = 'margin-inline-end:6px;padding:2px 8px;font:600 11px/18px Lato,sans-serif;'
+        + 'color:#494c4e;background:#e3e9f1;border:1px solid #cdd5dc;border-radius:4px;'
+        + 'cursor:pointer;white-space:nowrap;vertical-align:middle;';
       b.addEventListener('click', onClick);
       return b;
     };
@@ -57,7 +59,7 @@
       }, 500);
     });
     const newTab = make('Open in new tab', () => window.open(location.href, '_blank'));
-    anchor.after(edit, newTab);
+    anchor.before(edit, newTab);
   }
   if (window.self === window.top) {
     setInterval(() => { try { addViewToolbarButtons(); } catch (e) {} }, 800);
