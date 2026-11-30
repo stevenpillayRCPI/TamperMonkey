@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.1
+// @version      5.0.2
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -20,6 +20,48 @@
 
   const S = (typeof unsafeWindow !== 'undefined' && unsafeWindow.RCPIShared) ? unsafeWindow.RCPIShared : window.RCPIShared;
   if (!S) { console.error('[rcpi-audit] RCPIShared not loaded — check @require'); return; }
+
+  // ─── VIEW TOOLBAR BUTTONS ───────────────────────────────────────────
+  // Edit and Open in new tab, beside Add Existing / Create New. The toolbar
+  // lives in the smart-curriculum iframe, so this runs from the top window
+  // (before the view-path check, which excludes /topics/ URLs on top) and
+  // polls because D2L re-renders and routes without reloading.
+  function addViewToolbarButtons() {
+    if (!/\/d2l\/le\/lessons\/\d+/i.test(location.pathname)) return;
+    const frame = Array.from(document.querySelectorAll('iframe'))
+      .find(f => /smart-curriculum/i.test(f.getAttribute('src') || ''));
+    const doc = frame && frame.contentDocument;
+    const anchor = doc && doc.querySelector('d2l-button.create-new-btn');
+    if (!anchor || anchor.parentNode.querySelector('.rcpi-view-btn')) return;
+
+    const make = (label, onClick) => {
+      const b = doc.createElement('d2l-button');
+      b.className = 'rcpi-view-btn';
+      b.setAttribute('type', 'button');
+      b.title = label;
+      b.textContent = label;
+      b.style.marginInlineStart = '6px';
+      b.addEventListener('click', onClick);
+      return b;
+    };
+    // Edit drives D2L's own Options > Edit item, opening the menu first if
+    // the item has not been rendered yet.
+    const edit = make('Edit', () => {
+      const item = () => doc.querySelector('d2l-menu-item#optEdit');
+      if (item()) { item().click(); return; }
+      const opener = doc.querySelector('d2l-button-icon.content-options-btn');
+      if (opener) opener.click();
+      setTimeout(() => {
+        if (item()) item().click();
+        else S.toast('Edit option not found for this page', document);
+      }, 500);
+    });
+    const newTab = make('Open in new tab', () => window.open(location.href, '_blank'));
+    anchor.after(edit, newTab);
+  }
+  if (window.self === window.top) {
+    setInterval(() => { try { addViewToolbarButtons(); } catch (e) {} }, 800);
+  }
 
   // @match stays domain-wide (narrower patterns have silently failed to
   // match the real content-frame URL before) — decide per-page at runtime.

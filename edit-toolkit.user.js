@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.1
+// @version      10.3.2
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -2211,6 +2211,7 @@
             <button id="bb-tk-insert-row" class="bb-btn bb-btn-plus" style="margin:0 0 8px;">+ Insert row at cursor</button>
             <button id="bb-tk-outline" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">🗂 Heading outline</button>
             <button id="bb-tk-replace" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">🔎 Find &amp; replace</button>
+            <button id="bb-tk-comp-rule-run" class="bb-btn bb-btn-fix" style="margin:0 0 8px;" title="Run every ticked rule from the Replaces tab on this page (snapshot saved first)">▶ Run ticked replaces</button>
             <button id="bb-tk-citations" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">📎 Link DOI / PMID citations</button>
             <button id="bb-tk-audit-launch" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">🔍 Open Content Audit (view mode)</button>
             <button id="bb-tk-save-next" class="bb-btn bb-btn-goto" style="margin:0 0 8px;" title="Save this page and jump straight to the next item in the course TOC">➡️ Save &amp; Next</button>
@@ -2349,6 +2350,7 @@
     // Replaces tab buttons
     panel.querySelector('#bb-tk-rule-add').addEventListener('click', () => { syncTinyRefs(); openRuleEditor(null); });
     panel.querySelector('#bb-tk-rule-run').addEventListener('click', () => runRulesNow(loadRules().filter(r => r.enabled)));
+    panel.querySelector('#bb-tk-comp-rule-run').addEventListener('click', () => runRulesNow(loadRules().filter(r => r.enabled)));
     panel.querySelector('#bb-tk-rule-export').addEventListener('click', openRulesExport);
     panel.querySelector('#bb-tk-rule-import').addEventListener('click', openRulesImport);
 
