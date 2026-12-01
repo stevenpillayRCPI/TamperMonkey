@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.4
+// @version      5.0.5
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -58,7 +58,26 @@
         else S.toast('Edit option not found for this page', document);
       }, 500);
     });
-    const newTab = make('Open in new tab', () => window.open(location.href, '_blank'));
+    const newTab = make('Open in new tab', async () => {
+      // Open now, navigate after the lookup, so the popup blocker allows it.
+      const tab = window.open('', '_blank');
+      if (!tab) return;
+      let target = location.href;
+      const m = location.pathname.match(/\/lessons\/(\d+)\/topics\/(\d+)/);
+      if (m) {
+        try {
+          const res = await fetch(`/d2l/api/le/unstable/${m[1]}/content/topics/${m[2]}`, { credentials: 'include' });
+          const path = res.ok ? (await res.json()).Url : '';
+          if (/^\/content\/.*\.html?($|\?)/i.test(path)) {
+            const url = new URL(path, location.origin);
+            url.searchParams.set('ou', m[1]);
+            url.searchParams.set('d2l_body_type', '3');
+            target = url.href;
+          }
+        } catch (e) { console.warn('[rcpi-audit] topic lookup failed', e); }
+      }
+      tab.location.href = target;
+    });
     anchor.before(edit, newTab);
   }
   if (window.self === window.top) {
