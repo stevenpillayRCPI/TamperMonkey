@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.9
+// @version      10.3.10
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -1895,7 +1895,7 @@
       } else if (img.alt.trim() === '' && !img.closest('.decorative')) {
         // blank alt is fine for decorative; flag if not inside .decorative
         if (!img.classList.contains('decorative') && !img.closest('figure.decorative')) {
-          issues.push({ type: 'warn', el: img, msg: 'Image has empty alt — mark as decorative if intentional' });
+          issues.push({ type: 'warn', el: img, msg: 'Image has empty alt. Mark it as decorative if that is intended' });
         }
       } else if (/\.(png|jpg|jpeg|gif|webp|svg)$/i.test(img.alt)) {
         issues.push({ type: 'warn', el: img, msg: `Alt text looks like a filename: "${img.alt}"` });
@@ -1917,7 +1917,7 @@
       if (text.length < 80 && (inner.startsWith('<strong>') || inner.startsWith('<b>'))) {
         const strongText = p.querySelector('strong, b');
         if (strongText && strongText.textContent.trim() === text) {
-          issues.push({ type: 'warn', el: p, msg: 'Possible fake heading — consider using a real h2/h3' });
+          issues.push({ type: 'warn', el: p, msg: 'Possible fake heading. Consider using a real h2 or h3' });
         }
       }
     });
@@ -3310,6 +3310,51 @@
     menu.addEventListener('mouseleave', hideOutlines);
   }
 
+  let auditOutlineTimer = null;
+
+  // Scroll to an element and outline it. Drawn over the editor, so nothing is
+  // written into the page content.
+  function showAuditIssue(el, label, isError) {
+    if (!el || !el.isConnected) { toast('Not found in the editor', 'warn'); return; }
+    // Empty or collapsed elements take up no space, so outline what holds them.
+    let target = el;
+    while (target.parentElement && target !== tinyDoc.body) {
+      const r = target.getBoundingClientRect();
+      if (isShown(target) && r.width && r.height) break;
+      target = target.parentElement;
+    }
+    target.scrollIntoView({ block: 'center' });
+    showOutlines([target], target === el ? label : `${label} (inside this area)`, isError);
+    clearTimeout(auditOutlineTimer);
+    auditOutlineTimer = setTimeout(hideOutlines, 3000);
+  }
+
+  function auditRow(type, title, notes, onClick) {
+    const row = document.createElement('div');
+    row.className = `bb-audit-row bb-audit-${type}`;
+    const icon = document.createElement('span');
+    icon.className = 'bb-audit-icon';
+    icon.textContent = type === 'error' ? '✕' : type === 'warn' ? '⚠' : 'i';
+    const msg = document.createElement('span');
+    msg.className = 'bb-audit-msg';
+    msg.textContent = title;
+    notes.filter(Boolean).forEach(text => {
+      const note = document.createElement('small');
+      note.className = 'bb-audit-note';
+      note.textContent = text;
+      msg.appendChild(note);
+    });
+    row.append(icon, msg);
+    if (onClick) {
+      row.tabIndex = 0;
+      row.setAttribute('role', 'button');
+      row.title = 'Click to show it in the editor';
+      row.addEventListener('click', onClick);
+      row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick(); } });
+    }
+    return row;
+  }
+
   function refreshAuditList() {
     const list = document.getElementById('bb-tk-audit-list');
     if (!list) return;
@@ -3324,30 +3369,85 @@
     updateBadges(errors, warnings);
 
     if (!issues.length) {
-      list.innerHTML = '<p class="bb-hint" style="color:#198754">✓ No issues found.</p>';
-      return;
+      list.innerHTML = '<p class="bb-hint" style="color:#198754">✓ No issues found by the editor checks.</p>';
     }
 
-    issues.forEach(issue => {
-      const row = document.createElement('div');
-      row.className = `bb-audit-row bb-audit-${issue.type}`;
+    [...issues].sort((a, b) => (a.type === 'error' ? 0 : 1) - (b.type === 'error' ? 0 : 1)).forEach(issue => {
+      list.appendChild(auditRow(issue.type, issue.msg, [],
+        issue.el && (() => showAuditIssue(issue.el, issue.msg, issue.type === 'error'))));
+    });
 
-      const icon = issue.type === 'error' ? '✕' : '⚠';
-      row.innerHTML = `<span class="bb-audit-icon">${icon}</span><span class="bb-audit-msg">${issue.msg}</span>`;
+    appendViewAudit(list);
+  }
 
-      if (issue.el) {
-        row.style.cursor = 'pointer';
-        row.title = 'Click to highlight in editor';
-        row.addEventListener('click', () => {
-          try {
-            issue.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            issue.el.style.outline = '3px solid #fd7e14';
-            setTimeout(() => { issue.el.style.outline = ''; }, 2500);
-          } catch {}
-        });
+  // ─── RESULTS FROM THE VIEW MODE AUDIT ───────────────────────────────────────
+  // What the Audit Toolkit saved for this topic, or null.
+  function readAuditHandoff() {
+    if (!S) return null;
+    const viewUrl = S.editUrlToViewUrl(location.pathname);
+    const tid = viewUrl ? S.topicKeyFromViewUrl(viewUrl) : null;
+    if (!tid) return null;
+    try { return JSON.parse(localStorage.getItem('rcpi-audit:' + tid) || 'null'); } catch { return null; }
+  }
+
+  function agoText(time) {
+    const min = Math.round((Date.now() - time) / 60000);
+    if (min < 1) return 'less than a minute ago';
+    if (min < 60) return `${min} min ago`;
+    if (min < 1440) return `${Math.round(min / 60)} h ago`;
+    return `${Math.round(min / 1440)} day(s) ago`;
+  }
+
+  // Keep in step with locatorKey() in audit-toolkit.user.js.
+  function auditLocatorKey(el) {
+    const url = el.getAttribute('src') || el.getAttribute('href') || '';
+    return {
+      file: url.split(/[?#]/)[0].split('/').filter(Boolean).pop() || '',
+      text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+    };
+  }
+
+  // Find the editor element matching an audit description: same address and
+  // text first, then address only, then text only.
+  function findAuditElement(loc) {
+    if (!loc || !tinyDoc?.body) return null;
+    const all = [...tinyDoc.body.getElementsByTagName(loc.tag)].map(el => ({ el, ...auditLocatorKey(el) }));
+    let same = all.filter(c => c.file === loc.file && c.text === loc.text);
+    if (!same.length && loc.file) same = all.filter(c => c.file === loc.file);
+    if (!same.length && loc.text) same = all.filter(c => c.text === loc.text);
+    return (same[loc.n] || same[0])?.el || null;
+  }
+
+  function appendViewAudit(list) {
+    const data = readAuditHandoff();
+    if (!data) return;
+    [['a11y', 'View mode accessibility check'], ['links', 'View mode link check']].forEach(([key, name]) => {
+      const section = data[key];
+      if (!section?.items) return;
+      const head = document.createElement('div');
+      head.className = 'bb-snip-divider';
+      head.textContent = `${name}, ${agoText(section.at)}`;
+      list.appendChild(head);
+      if (!section.items.length) {
+        const none = document.createElement('p');
+        none.className = 'bb-hint';
+        none.textContent = 'Nothing to fix.';
+        list.appendChild(none);
       }
-
-      list.appendChild(row);
+      section.items.forEach(item => {
+        const found = findAuditElement(item.loc);
+        list.appendChild(auditRow(item.sev, item.title, [
+          item.how && `How to fix: ${item.how}`,
+          item.how && item.detail,
+          item.loc ? (!found && 'Not found in the editor') : 'Applies to the whole page',
+        ], found && (() => { syncTinyRefs(); showAuditIssue(findAuditElement(item.loc), item.title, item.sev === 'error'); })));
+      });
+      if (section.total > section.items.length) {
+        const more = document.createElement('p');
+        more.className = 'bb-hint';
+        more.textContent = `${section.total - section.items.length} more in the view mode audit.`;
+        list.appendChild(more);
+      }
     });
   }
 
@@ -7846,7 +7946,11 @@ function addParagraphToRow(rowEl) {
       }
       .bb-audit-error .bb-audit-icon { color: #dc3545; font-weight: 700; }
       .bb-audit-warn  .bb-audit-icon { color: #fd7e14; font-weight: 700; }
-      .bb-audit-msg { flex: 1; }
+      .bb-audit-info  .bb-audit-icon { color: #006e62; font-weight: 700; }
+      .bb-audit-msg { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+      .bb-audit-note { display: block; color: #5c6670; font-size: 11px; }
+      .bb-audit-row[role="button"] { cursor: pointer; }
+      .bb-audit-row[role="button"]:hover { background: #f1f5fb; }
       .bb-badge {
         display: inline-block; border-radius: 10px; padding: 1px 6px;
         font-size: 11px; font-weight: 700; line-height: 1.4;
@@ -8834,21 +8938,19 @@ function addParagraphToRow(rowEl) {
   // knows Audit found something, without any direct call between scripts.
   function checkAuditHandoff() {
     const banner = document.getElementById('bb-tk-audit-banner');
-    if (!banner || !S) return;
-    const viewUrl = S.editUrlToViewUrl(location.pathname);
-    const tid = viewUrl ? S.topicKeyFromViewUrl(viewUrl) : null;
-    if (!tid) return;
-    let data;
-    try { data = JSON.parse(localStorage.getItem('rcpi-audit:' + tid) || 'null'); } catch { data = null; }
-    if (!data) return;
-    const ageMin = Math.round((Date.now() - data.scannedAt) / 60000);
-    const total = (data.a11yErrors || 0) + (data.linksBroken || 0);
-    if (!total) return;
-    banner.style.display = 'block';
+    if (!banner) return;
+    const data = readAuditHandoff();
+    const total = data ? (data.a11yErrors || 0) + (data.linksBroken || 0) : 0;
+    if (!total) { banner.style.display = 'none'; return; }
     banner.style.cssText = 'display:block;background:#fff3cd;border:1px solid #ffe08a;border-radius:4px;padding:6px 8px;font-size:11px;margin:0 0 8px;color:#664d03;';
-    banner.innerHTML = `⚠️ Audit found ${total} issue(s) ~${ageMin < 1 ? '<1' : ageMin} min ago — <a href="#" id="bb-audit-banner-fix" style="color:#664d03;text-decoration:underline;">Check &amp; fix</a>`;
-    const link = document.getElementById('bb-audit-banner-fix');
-    if (link) link.addEventListener('click', (e) => { e.preventDefault(); runFixPage(); });
+    const link = (id, text) => `<a href="#" id="${id}" style="color:#664d03;text-decoration:underline;">${text}</a>`;
+    const hasList = data.a11y || data.links;
+    banner.innerHTML = `⚠️ Audit found ${Number(total)} must fix issue(s), last scan ${agoText(data.scannedAt)}. `
+      + (hasList ? link('bb-audit-banner-see', 'See them') + ' | ' : '')
+      + link('bb-audit-banner-fix', 'Check &amp; fix');
+    const on = (id, action) => document.getElementById(id)?.addEventListener('click', e => { e.preventDefault(); action(); });
+    on('bb-audit-banner-see', () => showTab('audit'));
+    on('bb-audit-banner-fix', () => runFixPage());
   }
 
   // ─── FOLDED IN: NEW PAGE UNIQUE NAMES ──────────────────────────────────
@@ -9942,6 +10044,12 @@ function addParagraphToRow(rowEl) {
     attachMutationObserver();
     attachEditorListeners();
     checkAuditHandoff();
+    // A scan in another tab updates the banner and the Audit tab straight away.
+    window.addEventListener('storage', e => {
+      if (!e.key || !e.key.startsWith('rcpi-audit:')) return;
+      checkAuditHandoff();
+      if (activeTab() === 'audit') refreshAuditList();
+    });
 
     // Auto-snapshot the editor's opening state once it's available, and show the
     // initial word count. The snapshot gives a per-session restore point.

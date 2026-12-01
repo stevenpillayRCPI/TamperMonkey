@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.3
+// @version      5.0.4
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -184,27 +184,152 @@
     });
   }
 
+  // ─── PLAIN WORDING ──────────────────────────────────────────────────
+  // [message from the shared core, short plain title, how to fix it]. The
+  // original message is still shown underneath as detail. A check with no
+  // line here (e.g. a new custom check) shows its own message.
+  const PLAIN = [
+    [/missing alt attribute entirely/i, 'Image has no description', 'Add alternative text. If the image is only decoration, mark it as decorative.'],
+    [/Decorative-looking image/i, 'Decorative image is not marked as decorative', 'Mark it as decorative.'],
+    [/empty alt but src suggests/i, 'Check this image really is decoration', 'If it carries information, add a description.'],
+    [/redundant phrase/i, 'Image description starts with "image of" or similar', 'Remove the opening words and describe what it shows.'],
+    [/alt text is very long/i, 'Image description is very long', 'Keep it under 150 characters. Put longer detail in the text or a transcript.'],
+    [/looks like a filename/i, 'Image description is a file name', 'Replace it with what the image shows.'],
+    [/Duplicate alt text/i, 'Same description used on more than one image', 'Describe each image differently, unless they are identical.'],
+    [/Image is very wide/i, 'Image file is larger than needed', 'Resize it before uploading.'],
+    [/Link has no visible text/i, 'Link has no text', 'Add words that say where it goes.'],
+    [/Non-descriptive link text/i, 'Link text does not say where it goes', 'Use the name of the page or document as the link text.'],
+    [/bare URL/i, 'Link shows a web address as its text', 'Replace the address with a title.'],
+    [/no file type in its text/i, 'File link does not say what type of file it is', 'Add the type to the link text, for example (PDF).'],
+    [/verify the document itself/i, 'Check the linked file is accessible', 'Open the file and check its headings and image descriptions.'],
+    [/opens in a new tab with no warning/i, 'Link opens a new tab without saying so', 'Add (opens in new tab) to the link text.'],
+    [/Hardcoded Brightspace URL/i, 'Link points straight to a Brightspace address', 'Insert it as a Quicklink so it still works after a course copy.'],
+    [/Broken fragment link/i, 'Link to a place on this page that does not exist', 'Fix or remove the link.'],
+    [/Legacy <a name/i, 'Old style page anchor', 'Move the name to an id on the target element.'],
+    [/Duplicate id/i, 'Two items on the page share one ID', 'This often follows copy and paste. Delete the copy and add it again with the toolkit.'],
+    [/Empty paragraph/i, 'Empty paragraph', 'Delete it. Check & fix in the Edit Toolkit can do this.'],
+    [/Table has no caption/i, 'Table has no caption', 'Add a caption saying what the table shows.'],
+    [/Table has no <th>/i, 'Table has no header cells', 'Mark the top row or first column as headers.'],
+    [/<th> missing scope/i, 'Table header does not say if it heads a row or a column', 'Set the header scope to row or column.'],
+    [/<b> used for/i, 'Bold text uses old markup', 'Run Check & fix in the Edit Toolkit.'],
+    [/Low colour contrast/i, 'Text is hard to read against its background', 'Use darker text or a lighter background.'],
+    [/font-size .* is small/i, 'Text is very small', 'Remove the fixed font size.'],
+    [/no caption track/i, 'Video or audio has no captions or transcript', 'Add captions, or a transcript accordion next to it.'],
+    [/no nearby transcript accordion/i, 'Video has no transcript nearby', 'Add a transcript accordion and check captions are switched on.'],
+    [/Transcript accordion found but/i, 'Transcript is empty', 'Add the transcript text.'],
+    [/Autoplaying media/i, 'Media plays by itself with no controls', 'Turn off autoplay or show the controls.'],
+    [/placeholder text/i, 'Placeholder text is still in an accordion', 'Write the real content.'],
+    [/shape\/colour\/position alone/i, 'Instruction relies on colour, shape or position', 'Name the button or link by its label as well.'],
+    [/Auto-playing animation/i, 'Animation cannot be paused', 'Remove it or add a pause button.'],
+    [/meta refresh/i, 'Page redirects on a timer', 'Remove the redirect.'],
+    [/No lang attribute/i, 'Page language is not set', 'Run Check & fix in the Edit Toolkit.'],
+    [/iframe has no title/i, 'Embedded content has no title', 'Add a title that says what is embedded.'],
+    [/iframe title is generic/i, 'Embedded content title is too vague', 'Say what is embedded.'],
+    [/Icon-only control/i, 'Icon button or link has no name', 'Add a label saying what it does.'],
+    [/Multiple h1/i, 'More than one main heading', 'Keep one Heading 1 and change the others to Heading 2.'],
+    [/^Empty h\d heading/i, 'Empty heading', 'Add text or delete it.'],
+    [/Very short heading/i, 'Very short heading', 'Check it is meant to be a heading.'],
+    [/All-caps heading/i, 'Heading is all capitals', 'Use normal capital letters.'],
+    [/Heading level skipped/i, 'Heading level skipped', 'Go down one heading level at a time.'],
+  ];
+  const SEV_GROUPS = [['error', 'Must fix'], ['warn', 'Should fix'], ['info', 'Good to know']];
+  function plain(issue) {
+    const hit = PLAIN.find(p => p[0].test(issue.msg));
+    return hit ? { title: hit[1], how: hit[2] } : { title: issue.msg, how: '' };
+  }
+
+  // ─── LOCATE WITH A LABELLED OUTLINE ─────────────────────────────────
+  let outline = null;
+  function clearOutline() {
+    if (!outline) return;
+    clearInterval(outline.timer);
+    outline.box.remove();
+    outline = null;
+  }
+  function locate(el, label, severity) {
+    if (!el) return;
+    S.locateInPage(el);                 // opens collapsed parents and scrolls
+    clearOutline();
+    const doc = el.ownerDocument;
+    const colour = severity === 'error' || severity === 'err' ? '#a4161a' : '#8a3d12';
+    const box = doc.createElement('div');
+    box.setAttribute('data-rcpi-outline', '');
+    box.style.cssText = `position:fixed;z-index:1999999;pointer-events:none;box-sizing:border-box;border:3px solid ${colour};border-radius:4px;display:none;`;
+    const tag = doc.createElement('div');
+    tag.textContent = label || 'Here';
+    tag.style.cssText = `position:absolute;left:-3px;bottom:100%;max-width:360px;width:max-content;background:${colour};color:#fff;font:700 12px/1.3 Lato,sans-serif;padding:3px 8px;`;
+    box.appendChild(tag);
+    doc.body.appendChild(box);
+    const started = Date.now();
+    const draw = () => {
+      if (!el.isConnected || Date.now() - started > 4000) { clearOutline(); return; }
+      const r = el.getBoundingClientRect();
+      Object.assign(box.style, { display: r.width || r.height ? 'block' : 'none', left: r.left - 4 + 'px', top: r.top - 4 + 'px', width: r.width + 8 + 'px', height: r.height + 8 + 'px' });
+      // keep the label on screen when the element is at the very top
+      Object.assign(tag.style, r.top < 30 ? { bottom: 'auto', top: '100%' } : { top: 'auto', bottom: '100%' });
+    };
+    outline = { box, timer: setInterval(draw, 100) };
+    draw();
+  }
+
   // ─── localStorage HANDOFF (Edit Toolkit reads this) ─────────────────
   // Keyed by the shared core's canonical topic key so the Edit Toolkit,
-  // opened later on the same topic/unit's /edit/ URL, can show "Audit
-  // found N issues" without any direct call between the two scripts (GM
+  // opened later on the same topic/unit's /edit/ URL, can list what the
+  // audit found, without any direct call between the two scripts (GM
   // storage is isolated per-script; localStorage on this origin is shared).
-  function writeHandoff(summary) {
+  // Each scan updates only its own section and counts.
+  const HANDOFF_LIMIT = 100;
+  // A description of an element that the Edit Toolkit can search for. Keep in
+  // step with auditLocatorKey() in edit-toolkit.user.js.
+  function locatorKey(el) {
+    const url = el.getAttribute('src') || el.getAttribute('href') || '';
+    return {
+      file: url.split(/[?#]/)[0].split('/').filter(Boolean).pop() || '',
+      text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+    };
+  }
+  function describeElement(el) {
+    if (!el || !el.ownerDocument || el === el.ownerDocument.body) return null;
+    const tag = el.tagName.toLowerCase();
+    const key = locatorKey(el);
+    const alike = [...el.ownerDocument.body.getElementsByTagName(tag)].filter(o => {
+      const k = locatorKey(o);
+      return k.file === key.file && k.text === key.text;
+    });
+    return { tag, file: key.file, text: key.text, n: Math.max(0, alike.indexOf(el)) };
+  }
+  function writeHandoff(section, counts, found) {
     const bsUrl = S.getBrightspaceUrl();
     const tid = S.topicKeyFromViewUrl(bsUrl);
     if (!tid) return;
     try {
-      localStorage.setItem('rcpi-audit:' + tid, JSON.stringify({
-        scannedAt: Date.now(), url: bsUrl, ...summary
-      }));
+      let data = {};
+      try { data = JSON.parse(localStorage.getItem('rcpi-audit:' + tid)) || {}; } catch (e) {}
+      const items = found.slice(0, HANDOFF_LIMIT).map(f => ({ sev: f.sev, title: f.title, how: f.how, detail: f.detail, loc: describeElement(f.el) }));
+      Object.assign(data, counts, { scannedAt: Date.now(), url: bsUrl });
+      data[section] = { at: Date.now(), total: found.length, items };
+      localStorage.setItem('rcpi-audit:' + tid, JSON.stringify(data));
     } catch (e) {}
   }
 
   // ─── A11Y TAB ────────────────────────────────────────────────────────
   let a11yResult = null;
   function runA11yScan() {
-    a11yResult = S.runA11y(document.body);
-    return a11yResult;
+    const result = S.runA11y(document.body);
+    // Drop exact repeats (same element, same message) and add plain wording.
+    const seen = new Map();
+    result.issues = result.issues.filter(i => {
+      if (!seen.has(i.el)) seen.set(i.el, new Set());
+      if (i.el && seen.get(i.el).has(i.msg)) return false;
+      seen.get(i.el).add(i.msg);
+      return true;
+    }).map(i => Object.assign(i, plain(i)))
+      .sort((a, b) => S.SEV_ORDER[a.severity] - S.SEV_ORDER[b.severity]);
+    a11yResult = result;
+    const count = sev => result.issues.filter(i => i.severity === sev).length;
+    writeHandoff('a11y', { a11yErrors: count('error'), a11yWarnings: count('warn'), a11yTotal: result.issues.length },
+      result.issues.map(i => ({ sev: i.severity, title: i.title, how: i.how, detail: i.msg, el: i.el })));
+    return result;
   }
 
   function renderA11yTab(bodyEl) {
@@ -231,37 +356,43 @@
           <span class="rcpi-muted">${wordCount} words · ~${readMins} min read</span>
         </div>`;
       updateFabBadge();
-      writeHandoff({ a11yErrors: errors, a11yWarnings: warns, a11yTotal: issues.length });
 
-      const sorted = issues.slice().sort((a, b) => S.SEV_ORDER[a.severity] - S.SEV_ORDER[b.severity]);
       listEl.innerHTML = '';
-      if (!sorted.length) { listEl.innerHTML = '<div class="rcpi-empty">No issues found.</div>'; return; }
-      sorted.forEach(is => {
-        const row = uiMountDoc.createElement('div');
-        row.className = 'rcpi-row rcpi-sev-' + is.severity;
-        row.innerHTML = `
-          <div class="rcpi-row-main">
-            <span class="rcpi-sev-dot"></span>
-            <span class="rcpi-cat">${S.escapeHtml(is.category)}</span>
-            <span class="rcpi-msg">${S.escapeHtml(is.msg)}</span>
-          </div>
-          <button class="rcpi-locate-btn" ${is.el ? '' : 'disabled'}>Locate</button>`;
-        if (is.el) row.querySelector('.rcpi-locate-btn').addEventListener('click', () => S.locateInPage(is.el));
-        listEl.appendChild(row);
+      if (!issues.length) { listEl.innerHTML = '<div class="rcpi-empty">No issues found.</div>'; return; }
+      SEV_GROUPS.forEach(([sev, heading]) => {
+        const group = issues.filter(i => i.severity === sev);
+        if (!group.length) return;
+        const h = uiMountDoc.createElement('div');
+        h.className = 'rcpi-sec-title';
+        h.textContent = `${heading} (${group.length})`;
+        listEl.appendChild(h);
+        group.forEach(is => {
+          const row = uiMountDoc.createElement('div');
+          row.className = 'rcpi-row rcpi-sev-' + is.severity;
+          row.innerHTML = `
+            <div class="rcpi-row-main">
+              <span class="rcpi-cat">${S.escapeHtml(is.category)}</span>
+              <span class="rcpi-msg">${S.escapeHtml(is.title)}</span>
+              ${is.how ? `<div class="rcpi-how">${S.escapeHtml(is.how)}</div><div class="rcpi-muted">${S.escapeHtml(is.msg)}</div>` : ''}
+            </div>
+            <button class="rcpi-locate-btn" ${is.el ? '' : 'disabled'}>Locate</button>`;
+          if (is.el) row.querySelector('.rcpi-locate-btn').addEventListener('click', () => locate(is.el, is.title, is.severity));
+          listEl.appendChild(row);
+        });
       });
     }
 
     bodyEl.querySelector('[data-rescan]').addEventListener('click', () => { a11yResult = null; draw(); S.toast('Rescanned', uiMountDoc); });
     bodyEl.querySelector('[data-export-csv]').addEventListener('click', () => {
       if (!a11yResult) return;
-      const rows = [['Severity', 'Category', 'Message']];
-      a11yResult.issues.forEach(i => rows.push([i.severity, i.category, i.msg]));
+      const rows = [['Severity', 'Category', 'Issue', 'How to fix', 'Detail']];
+      a11yResult.issues.forEach(i => rows.push([i.severity, i.category, i.title, i.how, i.msg]));
       S.downloadCsv(rows, 'a11y-report', uiMountDoc);
     });
     bodyEl.querySelector('[data-export-md]').addEventListener('click', () => {
       if (!a11yResult) return;
       const md = ['# Accessibility report', '', `URL: ${location.href}`, ''].concat(
-        a11yResult.issues.map(i => `- **${i.severity.toUpperCase()}** [${i.category}] ${i.msg}`)
+        a11yResult.issues.map(i => `- **${i.severity.toUpperCase()}** [${i.category}] ${i.title}${i.how ? `. ${i.how}\n  - ${i.msg}` : ''}`)
       ).join('\n');
       S.downloadMarkdown(md, 'a11y-report', uiMountDoc);
     });
@@ -306,7 +437,7 @@
             <span class="rcpi-muted">${S.escapeHtml(m.reasons.join(', '))}</span></span>
           </div>
           <button class="rcpi-locate-btn">Locate</button>`;
-        row.querySelector('.rcpi-locate-btn').addEventListener('click', () => S.locateInPage(m.a));
+        row.querySelector('.rcpi-locate-btn').addEventListener('click', () => locate(m.a, 'URL formatting issue', 'warn'));
         lintEl.appendChild(row);
       });
     }
@@ -325,7 +456,6 @@
           <span class="rcpi-badge info">${redirect.length} redirect${redirect.length===1?'':'s'}</span>
           <span class="rcpi-muted">${uncertain.length} uncertain</span>
         </div>`;
-      writeHandoff({ linksBroken: broken.length, linksWarn: warn.length, linksChecked: probeResult.length });
 
       const groups = [['Broken', broken, 'err'], ['Warnings', warn, 'warn'], ['Redirects', redirect, 'info'], ['Uncertain', uncertain, 'info']];
       groups.forEach(([label, items, cls]) => {
@@ -342,7 +472,7 @@
               <span class="rcpi-msg">${S.escapeHtml(r.url)}<br><span class="rcpi-muted">${S.escapeHtml(r.reason || '')}</span></span>
             </div>
             <button class="rcpi-locate-btn" ${els.length ? '' : 'disabled'}>Locate</button>`;
-          if (els.length) row.querySelector('.rcpi-locate-btn').addEventListener('click', () => S.locateInPage(els[0]));
+          if (els.length) row.querySelector('.rcpi-locate-btn').addEventListener('click', () => locate(els[0], r.reason || label, cls));
           listEl.appendChild(row);
         });
       });
@@ -361,6 +491,18 @@
       });
       probeRunning = false;
       progEl.style.display = 'none';
+      const bad = probeResult.filter(r => r.klass === 'broken' || r.klass === 'warn');
+      writeHandoff('links', {
+        linksBroken: bad.filter(r => r.klass === 'broken').length,
+        linksWarn: bad.filter(r => r.klass === 'warn').length,
+        linksChecked: probeResult.length,
+      }, bad.sort((a, b) => (a.klass === 'broken' ? 0 : 1) - (b.klass === 'broken' ? 0 : 1)).map(r => ({
+        sev: r.klass === 'broken' ? 'error' : 'warn',
+        title: r.klass === 'broken' ? 'Broken link or image' : 'Link or image to check',
+        how: 'Open the address, then correct or replace it.',
+        detail: `${r.url}${r.reason ? ' (' + r.reason + ')' : ''}`,
+        el: (r.anchors || [])[0] || (r.imgs || [])[0],
+      })));
       drawProbe();
       updateFabBadge();
     });
@@ -414,7 +556,7 @@
 
         row.innerHTML = `<div class="rcpi-row-main"><span class="rcpi-msg">${S.escapeHtml(text)}…<br>${statusHtml}</span></div>
           <button class="rcpi-locate-btn">Locate</button>`;
-        row.querySelector('.rcpi-locate-btn').addEventListener('click', () => S.locateInPage(el));
+        row.querySelector('.rcpi-locate-btn').addEventListener('click', () => locate(el, 'Reference', 'warn'));
         listEl.appendChild(row);
 
         if (!rawDoi) {
@@ -441,7 +583,7 @@
           row.className = 'rcpi-row';
           row.innerHTML = `<div class="rcpi-row-main"><span class="rcpi-msg">${S.escapeHtml((el.textContent || '').trim().slice(0, 90))}</span></div>
             <button class="rcpi-locate-btn">Locate</button>`;
-          row.querySelector('.rcpi-locate-btn').addEventListener('click', () => S.locateInPage(el));
+          row.querySelector('.rcpi-locate-btn').addEventListener('click', () => locate(el, 'Reference', 'warn'));
           listEl.appendChild(row);
         });
       }
@@ -599,7 +741,7 @@
         });
         const btn = uiMountDoc.createElement('button');
         btn.className = 'rcpi-locate-btn'; btn.textContent = 'Locate';
-        btn.addEventListener('click', () => S.locateInPage(r.img.closest('figure') || r.img));
+        btn.addEventListener('click', () => locate(r.img.closest('figure') || r.img, r.name || 'Image', r.o.sev));
         row.appendChild(main); row.appendChild(btn);
         list.appendChild(row);
       });
@@ -753,7 +895,7 @@
     function goTo(i) {
       if (!matches.length) return;
       cursor = ((i % matches.length) + matches.length) % matches.length;
-      S.locateInPage(matches[cursor].el);
+      locate(matches[cursor].el, `Match ${cursor + 1} of ${matches.length}`, 'warn');
       countEl.textContent = `${cursor + 1} / ${matches.length}`;
       resultsEl.querySelectorAll('.rcpi-row').forEach((r, ri) => r.classList.toggle('rcpi-row-active', ri === cursor));
     }
@@ -805,6 +947,10 @@
   function mount() {
     if (isExcludedPage()) { removePanel(); return; }
     injectAuditCss(uiMountDoc);
+    // Results belong to the page they came from.
+    a11yResult = null;
+    probeResult = null;
+    clearOutline();
     const tabs = [
       { id: 'a11y', label: 'Accessibility', render: renderA11yTab },
       { id: 'links', label: 'Links & URLs', render: renderLinksTab },
@@ -894,6 +1040,7 @@
       .rcpi-set-row { display: block; font-size: 13px; margin-bottom: 8px; }
       .rcpi-textarea { width: 100%; box-sizing: border-box; font: 12px monospace; border: 1px solid #cdd5dc; border-radius: 4px; padding: 6px; }
       .rcpi-checking { color: #6e7477; font-style: italic; }
+      .rcpi-how { font-size: 12px; color: #1b2733; margin: 2px 0; }
     `;
     doc.head.appendChild(s);
   }
