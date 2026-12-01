@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.10
+// @version      10.3.11
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -1437,6 +1437,35 @@
           id: fid(), category: 'Structure',
           label: `Remove <p> inside <${cell.tagName.toLowerCase()}>: "${pEl.textContent.trim().slice(0, 40)}"`,
           apply: () => { while (pEl.firstChild) pEl.parentNode.insertBefore(pEl.firstChild, pEl); pEl.remove(); }
+        });
+      });
+    }
+
+    // 17b. Text stuck inside a locked component wrapper (cannot be typed in)
+    // -> move it just outside, where it can be edited.
+    {
+      const stuck = [...body.querySelectorAll('p, h2, h3, h4, h5, h6, ul, ol')].filter(n => {
+        const box = n.parentElement;
+        return box.matches('[class*="col-"], div[contenteditable="false"]:not([class])') && isLockedBox(box)
+          && !n.hasAttribute('contenteditable') && !n.querySelector('[contenteditable]')
+          && !n.closest('d2l-element, [class*="d2l-cplus"], .mceNonEditable');
+      });
+      // Text above the component moves above it, text below moves below.
+      const moves = stuck.map(n => {
+        let prev = n.previousElementSibling;
+        while (prev && stuck.includes(prev)) prev = prev.previousElementSibling;
+        return { n, before: !prev };
+      });
+      // Applied one at a time, so below-moves run last-first to keep their order.
+      [...moves.filter(m => m.before), ...moves.filter(m => !m.before).reverse()].forEach(({ n, before }) => {
+        fixes.push({
+          id: fid(), category: 'Structure',
+          label: `Move text that cannot be edited out of its component: "${n.textContent.trim().slice(0, 40) || '(blank)'}"`,
+          apply: () => {
+            if (!n.isConnected) return;
+            const anchor = insertAnchor(n.parentElement, before);
+            anchor.parentNode.insertBefore(n, before ? anchor : anchor.nextSibling);
+          }
         });
       });
     }
@@ -4282,12 +4311,30 @@
     return blk;
   }
 
+  // True when text placed directly inside `node` could not be edited.
+  function isLockedBox(node) {
+    if (!node || node === tinyDoc.body) return false;
+    return node.closest('[contenteditable]')?.getAttribute('contenteditable') === 'false';
+  }
+
+  // The element to insert beside, so that new text next to `el` can be typed in:
+  // climbs out of locked component wrappers and keeps two-part components whole.
+  function insertAnchor(el, before) {
+    let node = el;
+    if (!before && node.matches('.horizontal-tabs') && node.nextElementSibling?.matches('.tab-content')) node = node.nextElementSibling;
+    if (before && node.matches('.tab-content') && node.previousElementSibling?.matches('.horizontal-tabs')) node = node.previousElementSibling;
+    if (before && node.matches('.accordion') && node.previousElementSibling?.querySelector('.accordion-toggle-button')) node = node.previousElementSibling;
+    while (node.parentElement && isLockedBox(node.parentElement)) node = node.parentElement;
+    return node;
+  }
+
   function addParagraphAfterElement(el, pos) {
     const before = pos === 'before';
     const didWrite = tinyWrite((ed) => {
       const p = tinyDoc.createElement('p');
       p.innerHTML = '<br>';
-      el.parentNode.insertBefore(p, before ? el : el.nextSibling);
+      const anchor = insertAnchor(el, before);
+      anchor.parentNode.insertBefore(p, before ? anchor : anchor.nextSibling);
       ed.focus();
       const rng = tinyDoc.createRange();
       rng.setStart(p, 0); rng.collapse(true);
@@ -4301,8 +4348,8 @@
   function insertBrAdjacent(el, pos) {
     const didWrite = tinyWrite(() => {
       const br = tinyDoc.createElement('br');
-      if (pos === 'before') el.parentNode.insertBefore(br, el);
-      else el.parentNode.insertBefore(br, el.nextSibling);
+      const anchor = insertAnchor(el, pos === 'before');
+      anchor.parentNode.insertBefore(br, pos === 'before' ? anchor : anchor.nextSibling);
     }, 'insert br ' + pos, { ungated: true });
     if (didWrite) { toast('✓ <br> inserted', 'success'); scheduleAudit(); }
     else toast('Editor API unavailable', 'warn');
@@ -6087,7 +6134,9 @@ function addParagraphToRow(rowEl) {
           const linkBlock = tinyDoc.createElement('div');
           linkBlock.className = 'col-12';
           linkBlock.innerHTML = `<p><a class="pdf-download-link" href="${cleanSrc}" target="_blank" rel="noopener noreferrer" download>Download PDF</a></p>`;
-          if (col && col.parentNode) col.parentNode.insertBefore(linkBlock, col.nextSibling);
+          if (!col || !col.parentNode) return;
+          const anchor = insertAnchor(col, false);
+          anchor.parentNode.insertBefore(linkBlock, anchor.nextSibling);
         }, 'add pdf download link', { ungated: true });
         if (didWrite) { toast('✓ Download link added', 'success'); scheduleAudit(); }
       });
