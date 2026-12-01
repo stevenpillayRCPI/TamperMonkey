@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.8
+// @version      10.3.9
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -523,10 +523,51 @@
   //     sel, match       CSS selector, plus an optional extra test
   //     itemSel, items   for repeating items: selector and behaviour. Most need
   //                      only items: ITEMS.list
-  //     menu             true to give it a component Alt+right-click menu
+  //     menu             CSS selector, to give it a component Alt+right-click menu
+  //     owner            (optional) selector that stops items of a nested copy
+  //                      being counted, usually the same as sel
   //     kind, family, pairs   only for components that can be converted
-  // Write new behaviour only if items need more than cloning, moving and
-  // removing (see ITEMS.tabs for an example).
+  // Most components need nothing else. The three cases below need extra code.
+  //
+  // UNUSUAL ITEMS (one item is made of separate parts, like tab + pane)
+  //   1. Copy the ITEMS.tabs pattern:
+  //        ITEMS.mine = Object.assign({}, ITEMS.list, { ...only what differs });
+  //   2. Functions you can replace (el = the component element):
+  //        find(el, itemSel)           return the items
+  //        clicked(el, target, itemSel) return the item that was clicked
+  //        append(el, itemSel, token)  add a blank item, return true if added
+  //        duplicate(el, item, token)  copy an item, using token in new ids
+  //        remove(el, item)            delete an item and its other parts
+  //        moved(el, item, dir)        runs after move up (-1) or down (1)
+  //        placed(el, added, ref)      runs after "Add item" puts added before ref
+  //        changed(el)                 tidy-up used by the default functions
+  //        sideBySide                  true if a lone item sits in a row
+  //   3. Set items: ITEMS.mine on the type.
+  //   If part of it sits outside the matched element, also set paneOutside, and
+  //   check findTabContent, componentParts, routeFor and parentLevelOf, which
+  //   currently assume that outside part is .tab-content.
+  //
+  // NEW CONVERSION TARGET ("Convert to <new component>")
+  //   1. CONVERT_TARGETS: add { kind, label }.
+  //   2. buildFromPairs: add a branch for that kind. It receives
+  //      [{ heading, bodyHTML }] and must return a row (TPL.wrapRow).
+  //   3. On the component's type set family to the same kind, so it is not
+  //      offered as a conversion to itself.
+  //   To also convert FROM it, set kind and pairs on the type and add a branch
+  //   to extractPairs that returns the same [{ heading, bodyHTML }] list.
+  //   Converting replaces the whole row.
+  //
+  // NEW ACCORDION STYLE (joins "Swap to ...")
+  //   1. Write its item generator and shell* function, then add it to the
+  //      Accordion tile's styles.
+  //   2. Add a type ABOVE plain 'Accordion' with family 'accordion', its own
+  //      kind and pairs, items: ITEMS.list, owner and menu '.accordion'. Change
+  //      the match tests of the other accordion types so they exclude it.
+  //   3. ACCORDION_VARIANTS: add { kind, label }.
+  //   4. extractPairs: add the kind to the accordion branch.
+  //   5. buildFromPairs: add the kind to the first condition.
+  //   6. accordionVariantHTML: add a branch that builds it. Without this, any
+  //      style that is not numbered is built as an icon accordion.
   const itemToken = () => Date.now().toString(36).slice(-4) + Math.floor(Math.random() * 99);
 
   const ITEMS = {};
@@ -2072,7 +2113,7 @@
 
   function genIconListItem() {
     return `<li contenteditable="true">
-  <i class="bi bi-check-circle-fill" aria-hidden="true" contenteditable="false"></i>New Item
+  <i class="bi bi-check-circle-fill" aria-hidden="true" contenteditable="false"></i>New Item 
 </li>`;
   }
 
