@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Block Builder Edit Toolkit
 // @namespace    rcpi-block-builder
-// @description  Alt+right-click toolkit for the RCPI block builder: tables, wrap+columns, convert, item-ops, row colour/insert/align, icon swap, image figure/decorative/transcript/search, fix/repair, outline, find & replace, saved replacement rules, citation linking, strip formatting, Alt-hint overlay, leader-key shortcuts, new-page filename slugify, backend filename display, Manage Files launcher + popup locator. Left dock. Alt-text copilot link.
+// @description  Alt+right-click toolkit for the RCPI block builder: Tools/Add/Edit tabs with click-to-place markers, tables, wrap+columns, convert, item-ops, row colour/align, icon swap, image figure/decorative/transcript/search, fix/repair, outline, saved replacement rules, citation linking, strip formatting, Alt-hint overlay, leader-key shortcuts, new-page filename slugify, backend filename display, Manage Files launcher + popup locator. Left dock. Alt-text copilot link.
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.2
+// @version      10.3.8
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -505,31 +505,255 @@
     }
   }
 
-  // ─── COMPONENT DETECTION ───────────────────────────────────────────────────
-  // Detectors. `match(el)` (optional) is an extra predicate when a CSS selector
-  // alone can't distinguish variants. The three accordions all share class
-  // "accordion": numbered adds .numbered-accordion; icon is identified by its
-  // .icon-header buttons; plain is neither.
-  const COMPONENT_DETECTORS = [
-    { type: 'Numbered Accordion', sel: '.accordion.numbered-accordion', itemSel: '.accordion-item' },
-    { type: 'Icon Accordion',     sel: '.accordion',  itemSel: '.accordion-item',
-      match: el => !el.classList.contains('numbered-accordion') && !!el.querySelector('.accordion-button.icon-header') },
-    { type: 'Accordion',          sel: '.accordion',  itemSel: '.accordion-item',
-      match: el => !el.classList.contains('numbered-accordion') && !el.querySelector('.accordion-button.icon-header') },
-    { type: 'Horizontal Tabs',    sel: '.horizontal-tabs',      itemSel: '.nav-item' },
-    { type: 'Vertical Tabs',      sel: '.vertical-tabs-wrapper',itemSel: '.nav-item' },
-    { type: 'Flipcards',          sel: '.flip-cards',           itemSel: '.flip-card-container' },
-    { type: 'Text Carousel',      sel: '.text-carousel',        itemSel: '.carousel-item' },
-    { type: 'Image Carousel',     sel: '.image-carousel',       itemSel: '.carousel-item' },
-    { type: 'Click and Reveal',   sel: '[class*="reveal-container"]', itemSel: null },
-    { type: 'Reveal Table',       sel: '.reveal-table',         itemSel: 'tbody tr' },
-    { type: 'Icon List',          sel: '.icon-list',            itemSel: 'li' },
-    { type: 'Timeline',           sel: '.timeline',             itemSel: '.timeline-item' },
-    { type: 'Icon Card',          sel: '.card-with-icon',       itemSel: null },
-    { type: 'Image',              sel: '.image-container',      itemSel: null },
-    { type: 'Image Column',       sel: '.image-column',         itemSel: null },
+  // ─── COMPONENT REGISTRY ─────────────────────────────────────────────────────
+  // The single list of components. The Add tab tiles, "On this page", the Edit
+  // tab, item actions, placement markers, convert, Wrap in and Alt hints all
+  // read from it.
+  //
+  // TO ADD A COMPONENT: add one entry to COMPONENTS.
+  //   tile, group, art   how it looks on the Add tab (art = SVG shapes, 48 x 32)
+  //   category           heading in the "Wrap in" menu
+  //   styles             [{ style, name, build }]; build returns a complete row
+  //                      (see the shell* functions). Two or more styles open a
+  //                      chooser under the tile; one inserts straight away.
+  //   slots              (optional) selectors for typing areas inside it, so
+  //                      "+ Inside" markers appear there
+  //   types              (optional) how to recognise it on a page:
+  //     type             name shown in the toolkit
+  //     sel, match       CSS selector, plus an optional extra test
+  //     itemSel, items   for repeating items: selector and behaviour. Most need
+  //                      only items: ITEMS.list
+  //     menu             true to give it a component Alt+right-click menu
+  //     kind, family, pairs   only for components that can be converted
+  // Write new behaviour only if items need more than cloning, moving and
+  // removing (see ITEMS.tabs for an example).
+  const itemToken = () => Date.now().toString(36).slice(-4) + Math.floor(Math.random() * 99);
+
+  const ITEMS = {};
+  // Repeating blocks that are siblings of each other.
+  ITEMS.list = {
+    sideBySide: false,
+    find: (el, itemSel) => [...el.querySelectorAll(itemSel)],
+    clicked: (el, tgt, itemSel) => tgt.closest(itemSel),
+    // Clone the last item verbatim (collapse/show state included, so it stays
+    // visible while editing), give it fresh ids and blank its text.
+    append(el, itemSel, token) {
+      const items = el.querySelectorAll(itemSel);
+      if (!items.length) return false;
+      const item = items[items.length - 1].cloneNode(true);
+      reidSubtree(item, token);
+      blankEditableText(item);
+      items[items.length - 1].parentNode.appendChild(item);
+      return true;
+    },
+    duplicate(el, item, token) {
+      const clone = item.cloneNode(true);
+      reidSubtree(clone, token);
+      item.parentNode.insertBefore(clone, item.nextSibling);
+      this.changed(el);
+    },
+    remove(el, item) { item.remove(); this.changed(el); },
+    moved(el) { this.changed(el); },                     // after move up / down
+    placed(el) { this.changed(el); },                    // after "add item here"
+    changed() {},                                        // tidy-up hook
+  };
+
+  ITEMS.revealRows = Object.assign({}, ITEMS.list, {
+    append(el, itemSel, token) {
+      const tbody = el.querySelector('tbody');
+      const rows = tbody ? tbody.querySelectorAll('tr') : [];
+      if (!rows.length) return false;
+      const clone = rows[rows.length - 1].cloneNode(true);
+      reidSubtree(clone, token);
+      tbody.appendChild(clone);
+      return true;
+    },
+  });
+
+  // Flip cards: the repeating unit is the col-* wrapper around each card.
+  ITEMS.flipcards = Object.assign({}, ITEMS.list, {
+    sideBySide: true,
+    find: (el, itemSel) => [...el.querySelectorAll(itemSel)].map(c => c.closest('[class*="col-"]') || c),
+    clicked: (el, tgt) => { const c = tgt.closest('.flip-card-container'); return c ? c.closest('[class*="col-"]') || c : null; },
+    append(el, itemSel, token) {
+      const containers = el.querySelectorAll(itemSel);
+      if (!containers.length) return false;
+      const lastCol = containers[containers.length - 1].closest('[class*="col-"]');
+      if (!lastCol) return false;
+      const col = lastCol.cloneNode(true);
+      reidSubtree(col, token);
+      const front = col.querySelector('.flip-card-front-content :is(h1,h2,h3,h4,h5,h6)');
+      if (front) { front.id = 'flip-card-title-' + token; front.textContent = 'Front Title'; }
+      const back = col.querySelector('.flip-card-header-primary :is(h1,h2,h3,h4,h5,h6)');
+      if (back) back.textContent = 'Back Title';
+      const backBody = col.querySelector('.flip-card-back-body [contenteditable="true"]');
+      if (backBody) backBody.innerHTML = '<p>Content</p>';
+      const flip = col.querySelector('.flip-card');
+      if (flip) flip.setAttribute('aria-labelledby', 'flip-card-title-' + token);
+      lastCol.parentNode.appendChild(col);
+      rebalanceFlipCards(el);
+      return true;
+    },
+    moved() {},
+    placed: el => rebalanceFlipCards(el),
+    changed: el => rebalanceFlipCards(el.querySelector('.flip-cards') || el),
+  });
+
+  ITEMS.carousel = Object.assign({}, ITEMS.list, {
+    append: appendCarouselSlide,
+    remove(el, item) {
+      item.remove();
+      const inner = el.querySelector('.carousel-inner');    // keep one slide active
+      if (inner && !inner.querySelector('.carousel-item.active')) {
+        const first = inner.querySelector('.carousel-item');
+        if (first) first.classList.add('active');
+      }
+      this.changed(el);
+    },
+    changed: el => resequenceCarousel(el),
+  });
+
+  // Tabs: each nav item is paired with a pane in .tab-content.
+  ITEMS.tabs = Object.assign({}, ITEMS.list, {
+    append: appendTab,
+    clicked: clickedTab,
+    duplicate: duplicateTab,
+    remove: removeTab,
+    moved: (el, item, dir) => moveTabPane(el, item, dir),
+    placed(el, added, ref) {
+      const content = findTabContent(el);
+      const paneOf = li => {
+        const target = (li.querySelector('.nav-link') || li).getAttribute('data-bs-target');
+        return target && content && content.querySelector('#' + cssEsc(target.slice(1)));
+      };
+      const a = paneOf(added), b = ref && paneOf(ref);
+      if (a && b) b.parentNode.insertBefore(a, b);
+    },
+  });
+  ITEMS.horizontalTabs = Object.assign({}, ITEMS.tabs, { sideBySide: true });
+
+  const slotsIn = (...sels) => sels.map(s => s + ' [contenteditable="true"]');
+  const artRect = (x, y, w, h, fill) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="1.5"${fill ? ` fill="${fill}"` : ''}/>`;
+  const artPath = (...d) => d.map(p => `<path d="${p}"/>`).join('');
+  const artLines = (x, w, ys) => artPath(...ys.map(y => `M${x} ${y}h${w}`));
+  const artPic = x => artRect(x, 5, 18, 22) + artPath(`M${x + 2} 23l5-7 4 5 3-3 3 5`);
+  const artInfo = x => `<circle cx="${x + 9}" cy="16" r="8"/>` + artPath(`M${x + 9} 15v5`, `M${x + 9} 11.5v.5`);
+  const NAVY = '#002d72', PALE = '#c9d6ea';
+  const one = (name, build) => [{ style: name, name, build }];
+  const colourStyles = (prefix, build) => ['white', 'primary', 'secondary', 'tertiary'].map(v => {
+    const style = v.charAt(0).toUpperCase() + v.slice(1);
+    return { style, name: `${prefix} (${style})`, build: () => build(v) };
+  });
+  const accordionPairs = kind => el => extractPairs(el, kind);
+
+  const COMPONENTS = [
+    { group: 'Text and lists', category: 'Text & Lists', tile: '2 columns',
+      art: artLines(5, 15, [8, 14, 20, 26]) + artLines(28, 15, [8, 14, 20, 26]),
+      styles: [{ style: 'With line', name: '2-Column Text', build: shellColumns2 }, { style: 'No line', name: '2-Column Text (No Line)', build: shellColumns2NoLine }] },
+    { group: 'Text and lists', category: 'Text & Lists', tile: '3 columns',
+      art: artLines(4, 10, [8, 14, 20, 26]) + artLines(19, 10, [8, 14, 20, 26]) + artLines(34, 10, [8, 14, 20, 26]),
+      styles: one('3-Column Text', shellColumns3) },
+    { group: 'Text and lists', category: 'Text & Lists', tile: 'Number list',
+      art: [3, 13, 23].map(y => artRect(5, y, 7, 7, NAVY) + artLines(17, 26, [y + 4])).join(''),
+      styles: one('Large Number List', shellLargeNumberList) },
+    { group: 'Text and lists', category: 'Text & Lists', tile: 'Icon list',
+      art: [6, 16, 26].map(y => `<circle cx="8" cy="${y}" r="3.2" fill="${NAVY}"/>` + artLines(17, 26, [y])).join(''),
+      styles: one('Icon List', shellIconList),
+      types: [{ type: 'Icon List', sel: '.icon-list', itemSel: 'li', items: ITEMS.list }] },
+
+    { group: 'Images and icons', category: 'Images', tile: 'Image', art: artPic(15),
+      styles: [{ style: 'Standard', name: 'Image Placeholder', build: shellImagePlaceholder }, { style: 'Decorative', name: 'Decorative Image Placeholder', build: shellDecorativeImagePlaceholder }],
+      types: [{ type: 'Image', sel: '.image-container' }] },
+    { group: 'Images and icons', category: 'Images', tile: 'Image + Text', art: artPic(4) + artLines(28, 16, [9, 16, 23]),
+      styles: one('Image + Text', shellImageTextLeft), types: [{ type: 'Image Column', sel: '.image-column' }] },
+    { group: 'Images and icons', category: 'Images', tile: 'Text + Image', art: artLines(4, 16, [9, 16, 23]) + artPic(26),
+      styles: one('Text + Image', shellImageTextRight) },
+    { group: 'Images and icons', category: 'Images', tile: 'Icon + Text', art: artInfo(4) + artLines(28, 16, [9, 16, 23]),
+      styles: one('Icon + Text', shellIconTextLeft) },
+    { group: 'Images and icons', category: 'Images', tile: 'Text + Icon', art: artLines(4, 16, [9, 16, 23]) + artInfo(26),
+      styles: one('Text + Icon', shellIconTextRight) },
+
+    { group: 'Cards', category: 'Cards', tile: 'Card',
+      art: artRect(8, 4, 32, 24) + artLines(13, 14, [11]) + artLines(13, 22, [17, 22]),
+      styles: colourStyles('Card', shellCard), slots: slotsIn('.card-body') },
+    { group: 'Cards', category: 'Cards', tile: 'Icon card',
+      art: artRect(4, 5, 40, 22) + `<circle cx="13" cy="16" r="4.5" fill="${NAVY}"/>` + artLines(23, 16, [12, 18]),
+      styles: colourStyles('Icon Card', shellIconCard), types: [{ type: 'Icon Card', sel: '.card-with-icon' }] },
+
+    { group: 'Interactive', category: 'Accordions', tile: 'Accordion',
+      art: artRect(6, 3, 36, 7, PALE) + artRect(6, 13, 36, 7) + artRect(6, 23, 36, 7),
+      styles: [{ style: 'Standard', name: 'Accordion', build: shellAccordion }, { style: 'Numbered', name: 'Numbered Accordion', build: shellNumberedAccordion }, { style: 'Icon', name: 'Icon Accordion', build: shellIconAccordion }],
+      slots: slotsIn('.accordion-body'),
+      // Order matters: the first match wins.
+      types: [
+        { type: 'Numbered Accordion', sel: '.accordion.numbered-accordion', itemSel: '.accordion-item', items: ITEMS.list, owner: '.accordion', menu: '.accordion',
+          kind: 'numbered-accordion', family: 'accordion', pairs: accordionPairs('numbered-accordion') },
+        { type: 'Icon Accordion', sel: '.accordion', itemSel: '.accordion-item', items: ITEMS.list, owner: '.accordion', menu: '.accordion',
+          match: el => !el.classList.contains('numbered-accordion') && !!el.querySelector('.accordion-button.icon-header'),
+          kind: 'icon-accordion', family: 'accordion', pairs: accordionPairs('icon-accordion') },
+        { type: 'Accordion', sel: '.accordion', itemSel: '.accordion-item', items: ITEMS.list, owner: '.accordion', menu: '.accordion',
+          match: el => !el.classList.contains('numbered-accordion') && !el.querySelector('.accordion-button.icon-header'),
+          kind: 'accordion', family: 'accordion', pairs: accordionPairs('accordion') },
+      ] },
+    { group: 'Interactive', category: 'Tabs', tile: 'Tabs',
+      art: artRect(5, 4, 12, 7, NAVY) + artRect(18, 4, 12, 7) + artRect(31, 4, 12, 7) + artRect(5, 11, 38, 17),
+      styles: [{ style: 'Horizontal', name: 'Horizontal Tabs', build: shellHorizontalTabs }, { style: 'Vertical', name: 'Vertical Tabs', build: shellVerticalTabs }],
+      slots: slotsIn('.tab-pane'),
+      types: [
+        // paneOutside: the tab content is a sibling of the matched element.
+        { type: 'Horizontal Tabs', sel: '.horizontal-tabs', itemSel: '.nav-item', items: ITEMS.horizontalTabs, owner: '.horizontal-tabs, .vertical-tabs-wrapper', menu: '.horizontal-tabs', paneOutside: true,
+          kind: 'horizontal-tabs', family: 'horizontal-tabs', pairs: accordionPairs('horizontal-tabs') },
+        { type: 'Vertical Tabs', sel: '.vertical-tabs-wrapper', itemSel: '.nav-item', items: ITEMS.tabs, owner: '.horizontal-tabs, .vertical-tabs-wrapper', menu: '.vertical-tabs-wrapper',
+          kind: 'vertical-tabs', family: 'vertical-tabs', pairs: accordionPairs('vertical-tabs') },
+      ] },
+    { group: 'Interactive', category: 'Carousels', tile: 'Flip cards',
+      art: artRect(5, 7, 17, 18, PALE) + artRect(26, 7, 17, 18) + artPath('M20 5c4-4 8-4 11 0', 'M31 1v4h-4'),
+      styles: one('Flip Cards', shellFlipCards), slots: slotsIn('.flip-card-front-content', '.flip-card-back-body'),
+      types: [{ type: 'Flipcards', sel: '.flip-cards', itemSel: '.flip-card-container', items: ITEMS.flipcards, menu: '.flip-cards',
+        kind: 'flipcards', family: 'flipcards', pairs: accordionPairs('flipcards') }] },
+    { group: 'Interactive', category: 'Carousels', tile: 'Carousel',
+      art: artRect(11, 5, 26, 19) + artPath('M6 11l-3 4 3 4', 'M42 11l3 4-3 4', 'M20 29h1', 'M24 29h1', 'M28 29h1'),
+      styles: [{ style: 'Text', name: 'Text Carousel', build: shellTextCarousel }, { style: 'Image', name: 'Image Carousel', build: shellImageCarousel }],
+      slots: slotsIn('.text-carousel-content', '.carousel-caption'),
+      types: [
+        { type: 'Text Carousel', sel: '.text-carousel', itemSel: '.carousel-item', items: ITEMS.carousel, menu: '.text-carousel', pairs: el => extractPairsGeneric(el, 'Text Carousel') },
+        { type: 'Image Carousel', sel: '.image-carousel', itemSel: '.carousel-item', items: ITEMS.carousel, menu: '.image-carousel', pairs: el => extractPairsGeneric(el, 'Image Carousel') },
+      ] },
+    { group: 'Interactive', category: 'Interactive', tile: 'Click reveal',
+      art: artRect(14, 3, 20, 9, NAVY) + artRect(8, 17, 32, 12) + artPath('M24 12v4'),
+      styles: one('Click and Reveal', shellClickAndReveal), slots: slotsIn('.reveal-item .collapse'),
+      types: [{ type: 'Click and Reveal', sel: '[class*="reveal-container"]' }] },
+    { group: 'Interactive', category: 'Tables', tile: 'Reveal table',
+      art: artRect(5, 5, 38, 22) + artPath('M5 12h38', 'M5 19h38', 'M22 5v22') + artRect(26, 13.5, 13, 4, NAVY),
+      styles: one('Reveal Table', shellRevealTable),
+      types: [{ type: 'Reveal Table', sel: '.reveal-table', itemSel: 'tbody tr', items: ITEMS.revealRows, menu: '.reveal-table', pairs: el => extractPairsGeneric(el, 'Reveal Table') }] },
+    { group: 'Interactive', category: 'Timeline', tile: 'Timeline',
+      art: artPath('M12 3v26') + [7, 16, 25].map(y => `<circle cx="12" cy="${y}" r="3" fill="${NAVY}"/>` + artLines(20, 22, [y])).join(''),
+      styles: one('Timeline', shellTimeline), slots: ['.timeline-content > div[contenteditable="true"]'],
+      types: [{ type: 'Timeline', sel: '.timeline', itemSel: '.timeline-item', items: ITEMS.list, owner: '.timeline', menu: '.timeline' }] },
+
+    { group: 'Other', category: 'Tables', tile: 'Table',
+      art: artRect(5, 5, 38, 22) + artPath('M5 12h38', 'M5 19h38', 'M18 5v22', 'M30 5v22'),
+      styles: one('Table', shellTable) },
+    { group: 'Other', category: 'Interactive', tile: 'Reflection',
+      art: artRect(7, 3, 34, 26) + artLines(12, 24, [9]) + artRect(12, 15, 24, 9, PALE),
+      styles: [{ style: 'With heading', name: 'Reflection', build: shellReflection }, { style: 'Content only', name: 'Reflection (content only)', build: shellReflectionContentOnly }] },
   ];
 
+  // ── Everything below is derived from COMPONENTS ──
+  const COMPONENT_DETECTORS = COMPONENTS.flatMap(c => c.types || []);
+  const TYPE_DEF = Object.fromEntries(COMPONENT_DETECTORS.map(d => [d.type, d]));
+  const itemsBehaviour = type => TYPE_DEF[type]?.items || null;
+  // "Wrap in" lists these under category headings, in this order.
+  const CATEGORY_ORDER = ['Text & Lists', 'Images', 'Cards', 'Accordions', 'Tabs', 'Carousels', 'Tables', 'Timeline', 'Interactive'];
+  const INSERT_LIBRARY = COMPONENTS
+    .flatMap(c => c.styles.map(s => ({ category: c.category, label: s.name, build: s.build })))
+    .sort((a, b) => CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category));
+  const COMPONENT_SEL = [...new Set(COMPONENT_DETECTORS.map(d => d.menu).filter(Boolean))].join(', ');
+  const CONTAINER_SEL = `.card, .reveal-container, .tab-content, ${COMPONENT_SEL}`;
+  const CONTENT_SLOT_SEL = COMPONENTS.flatMap(c => c.slots || []).join(', ');
+
+  // ─── COMPONENT DETECTION ───────────────────────────────────────────────────
   function detectComponents() {
     if (!tinyDoc) return [];
     const found = [];
@@ -570,10 +794,10 @@
   // the page-wide one-click fix.
   const WORD_ATTR = /^(paraid|paraeid|data-contrast|data-ccp-props|data-ccp-parse-fields|xml:lang|lang)$/i;
 
-  function scanFixIssues() {
+  function scanFixIssues(root) {
     const ed = getTinyEditor();
     if (!ed) return null;
-    const body = ed.getBody();
+    const body = root || ed.getBody();
     const fixes = [];
     const reviews = [];
     let n = 0;
@@ -1345,7 +1569,7 @@
     // touching this function.
     if (S) {
       try {
-        S.runCustomFixChecks({ body, ed: getTinyEditor(), doc: tinyDoc }).forEach(f => {
+        S.runCustomFixChecks({ body, ed: getTinyEditor(), doc: root ? body.ownerDocument : tinyDoc }).forEach(f => {
           fixes.push({ id: fid(), category: f.category || 'Custom', label: f.label, apply: f.apply });
         });
       } catch (e) { dbg('custom fix checks failed', e); }
@@ -1455,6 +1679,32 @@
 
     const applyNextBtn = modal.querySelector('#bb-fix-apply-next');
     if (applyNextBtn) applyNextBtn.addEventListener('click', () => {
+      const ed = getTinyEditor();
+      if (!ed) { toast('Editor not found', 'error'); return; }
+      // Re-run the scan on a copy of the page and apply the ticked fixes to it.
+      const ticked = new Set([...modal.querySelectorAll('.bb-fix-chk:checked')].map(c => c.getAttribute('data-fix')));
+      const chosen = fixes.filter(f => ticked.has(f.id));
+      const before = ed.getBody();
+      const copy = copyBody(before);
+      const copyScan = scanFixIssues(copy);
+      const failed = [];
+      chosen.forEach(f => {
+        const twin = copyScan && copyScan.fixes.find(x => x.id === f.id && x.label === f.label);
+        if (!twin) { failed.push(f.label); return; }
+        try { twin.apply(copy); } catch (err) { failed.push(f.label); }
+      });
+      const notes = chosen.map(f => f.label);
+      if (!chosen.length) notes.push('No fixes ticked. The page will be saved as it is.');
+      failed.forEach(l => notes.push('Could not preview: ' + l));
+      showChangePreview({
+        title: 'Preview: apply, save and next',
+        before, after: copy, notes,
+        confirmLabel: 'Apply, save and next',
+        onConfirm: applyAndNext
+      });
+    });
+
+    function applyAndNext() {
       const { applied, ok } = applyTickedFixes();
       if (applied && !ok) { toast('Editor API unavailable — could not apply fixes', 'error'); return; }
       if (applied) {
@@ -1464,7 +1714,7 @@
       }
       modal.remove();
       SaveNext.saveAndNext(applyNextBtn);
-    });
+    }
   }
 
   // The 🔧 button / shortcut now opens the preview-first flow.
@@ -1735,26 +1985,6 @@
 </div>`;
   }
 
-  function genTabItem(parentId, index) {
-    const tabId     = `${parentId}-tab-${index}`;
-    const contentId = `${parentId}-content-${index}`;
-    return {
-      nav: `<li class="nav-item" role="presentation">
-  <span class="deletion-guard" contenteditable="true"></span>
-  <button class="nav-link" id="${tabId}" data-bs-toggle="tab" data-bs-target="#${contentId}"
-          role="tab" aria-controls="${contentId}" aria-selected="false" type="button" contenteditable="false">
-    <span class="deletion-guard" contenteditable="true">&nbsp;</span>
-    <span contenteditable="true">New Tab </span>
-    <span class="deletion-guard" contenteditable="true">&nbsp;</span>
-  </button>
-  <span class="deletion-guard" contenteditable="true"></span>
-</li>`,
-      content: `<div class="tab-pane" id="${contentId}" role="tabpanel" aria-labelledby="${tabId}">
-  <div contenteditable="true"><h3>New Tab </h3><p>Content </p></div>
-</div>`
-    };
-  }
-
   function genVerticalTabItem(parentId, index) {
     const tabId     = `${parentId}-vtab-${index}`;
     const contentId = `${parentId}-vtab-${index}-content`;
@@ -1773,32 +2003,6 @@
   <div class="deletion-guard" contenteditable="true"></div>
 </div>`
     };
-  }
-
-  function genFlipcard(index) {
-    return `<div class="flip-card-wrapper mb-3">
-  <div class="flip-card-container">
-    <div class="flip-card mx-auto my-3 show" aria-labelledby="flip-card-title-${index}">
-      <div class="flip-card-inner" aria-label="Flip card" tabindex="0">
-        <div class="flip-card-front">
-          <div class="flip-card-front-content">
-            <div contenteditable="true"><h3 id="flip-card-title-${index}">Front Title </h3></div>
-          </div>
-        </div>
-        <div class="flip-card-back">
-          <div class="flip-card-back-content">
-            <div class="flip-card-header-primary">
-              <div contenteditable="true"><h3>Back Title </h3></div>
-            </div>
-            <div class="flip-card-back-body">
-              <div contenteditable="true"><p>Content </p></div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>`;
   }
 
   function genCarouselSlide(parentId, index) {
@@ -1868,7 +2072,7 @@
 
   function genIconListItem() {
     return `<li contenteditable="true">
-  <i class="bi bi-check-circle-fill" aria-hidden="true" contenteditable="false"></i>New Item 
+  <i class="bi bi-check-circle-fill" aria-hidden="true" contenteditable="false"></i>New Item
 </li>`;
   }
 
@@ -1893,8 +2097,7 @@
 
   // ─── INSERT COMPONENT LIBRARY ───────────────────────────────────────────────
   // Each shell builder returns a COMPLETE new row (already passed through
-  // TPL.wrapRow) ready to be inserted as a sibling row, the same way insertRow()
-  // inserts a plain/coloured row. Markup is sourced from RCPI-BS-Block-Builder.html
+  // TPL.wrapRow) ready to be placed as a sibling row. Markup is sourced from RCPI-BS-Block-Builder.html
   // / utils.js ground truth, reusing the existing per-item generators for the
   // first item of multi-item components.
 
@@ -2082,104 +2285,464 @@
 <p>Content</p></div></div></div>`);
   }
 
-  // The insertable library, grouped by category for the menu. `build` returns
-  // a full ready-to-insert row (see shell functions above).
-  const INSERT_LIBRARY = [
-    { category: 'Text & Lists', label: '2-Column Text',                build: shellColumns2 },
-    { category: 'Text & Lists', label: '2-Column Text (No Line)',      build: shellColumns2NoLine },
-    { category: 'Text & Lists', label: '3-Column Text',                build: shellColumns3 },
-    { category: 'Text & Lists', label: 'Large Number List',            build: shellLargeNumberList },
-    { category: 'Text & Lists', label: 'Icon List',                    build: shellIconList },
+  // ─── PANEL STATE, UNDO AND SELECTION ────────────────────────────────────────
+  let placing = null;      // active placement (see startPlacement)
+  let selected = null;     // { el, index, type } component shown on the Edit tab
+  let lastUndo = null;     // { before, after, page, label }
+  let nearPoint = null;    // editor point from "+ Add component" on the right-click menu
+  let addSearch = '';
+  let openTile = null;     // Add tab tile whose style chooser is showing
+  let editSignature = '';
 
-    { category: 'Images', label: 'Image Placeholder',                  build: shellImagePlaceholder },
-    { category: 'Images', label: 'Decorative Image Placeholder',       build: shellDecorativeImagePlaceholder },
-    { category: 'Images', label: 'Image + Text (Image Left)',          build: shellImageTextLeft },
-    { category: 'Images', label: 'Image + Text (Image Right)',         build: shellImageTextRight },
-    { category: 'Images', label: 'Icon + Text (Icon Left)',            build: shellIconTextLeft },
-    { category: 'Images', label: 'Icon + Text (Icon Right)',           build: shellIconTextRight },
+  const activeTab = () => document.querySelector('.bb-tab.active')?.dataset.tab;
 
-    { category: 'Cards', label: 'Card (White)',                        build: () => shellCard('white') },
-    { category: 'Cards', label: 'Card (Primary)',                      build: () => shellCard('primary') },
-    { category: 'Cards', label: 'Card (Secondary)',                    build: () => shellCard('secondary') },
-    { category: 'Cards', label: 'Card (Tertiary)',                     build: () => shellCard('tertiary') },
-    { category: 'Cards', label: 'Icon Card (White)',                   build: () => shellIconCard('white') },
-    { category: 'Cards', label: 'Icon Card (Primary)',                 build: () => shellIconCard('primary') },
-    { category: 'Cards', label: 'Icon Card (Secondary)',               build: () => shellIconCard('secondary') },
-    { category: 'Cards', label: 'Icon Card (Tertiary)',                build: () => shellIconCard('tertiary') },
+  function showTab(name) {
+    document.querySelectorAll('.bb-tab').forEach(b => {
+      const on = b.dataset.tab === name;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('.bb-tabpanel').forEach(p => p.classList.toggle('active', p.id === `bb-tk-${name}`));
+    hideOutlines();
+    if (placing && name !== (placing.kind === 'item' ? 'edit' : 'add')) cancelPlacement();
+    syncTinyRefs();
+    if (name === 'tools') refreshComponentList();
+    if (name === 'add') refreshAddPanel();
+    if (name === 'edit') { editSignature = ''; refreshEditPanel(); }
+    if (name === 'audit') refreshAuditList();
+    if (name === 'replacements') refreshRulesList();
+  }
 
-    { category: 'Accordions', label: 'Accordion',                      build: shellAccordion },
-    { category: 'Accordions', label: 'Numbered Accordion',             build: shellNumberedAccordion },
-    { category: 'Accordions', label: 'Icon Accordion',                 build: shellIconAccordion },
+  // Run an existing edit action and remember how to reverse it.
+  function track(label, action) {
+    const ed = getTinyEditor();
+    if (!ed) { toast('Editor not found', 'error'); return false; }
+    const before = ed.getContent();
+    action();
+    const after = ed.getContent();
+    if (after === before) return false;
+    lastUndo = { before, after, page: currentPageKey(), label };
+    afterChange();
+    return true;
+  }
 
-    { category: 'Tabs', label: 'Horizontal Tabs',                      build: shellHorizontalTabs },
-    { category: 'Tabs', label: 'Vertical Tabs',                        build: shellVerticalTabs },
+  function afterChange() {
+    hideOutlines();
+    refreshUndoBar();
+    scheduleAudit();
+    refreshComponentList();
+    editSignature = '';
+    if (activeTab() === 'edit') refreshEditPanel();
+  }
 
-    { category: 'Carousels', label: 'Flip Cards',                      build: shellFlipCards },
-    { category: 'Carousels', label: 'Text Carousel',                   build: shellTextCarousel },
-    { category: 'Carousels', label: 'Image Carousel',                  build: shellImageCarousel },
-
-    { category: 'Tables', label: 'Table',                              build: shellTable },
-    { category: 'Tables', label: 'Reveal Table',                       build: shellRevealTable },
-
-    { category: 'Timeline', label: 'Timeline',                         build: shellTimeline },
-
-    { category: 'Interactive', label: 'Click and Reveal',              build: shellClickAndReveal },
-    { category: 'Interactive', label: 'Reflection',                    build: shellReflection },
-    { category: 'Interactive', label: 'Reflection (content only)',     build: shellReflectionContentOnly },
-  ];
-
-  // ─── ADD-ITEM LOGIC ─────────────────────────────────────────────────────────
-  function getAddItemHTML(component) {
-    const { type, el } = component;
-    const parentId = el.id || uid('comp');
-
-    switch (type) {
-      case 'Accordion': {
-        const count = el.querySelectorAll('.accordion-item').length;
-        return { html: genAccordionItem(parentId, count + 1), label: 'Accordion Item', tabType: null };
-      }
-      case 'Numbered Accordion': {
-        const count = el.querySelectorAll('.accordion-item').length;
-        return { html: genNumberedAccordionItem(parentId, count), label: 'Numbered Accordion Item', tabType: null };
-      }
-      case 'Icon Accordion': {
-        const count = el.querySelectorAll('.accordion-item').length;
-        return { html: genIconAccordionItem(parentId, count), label: 'Icon Accordion Item', tabType: null };
-      }
-      case 'Horizontal Tabs': {
-        const count = el.querySelectorAll('.nav-item').length;
-        const t = genTabItem(el.id || parentId, count);
-        return { html: t.nav + '\n<!-- TAB CONTENT -->\n' + t.content, label: 'Tab (nav + content — paste nav into tab list, content into tab-content div)', tabType: 'horizontal', parts: t };
-      }
-      case 'Vertical Tabs': {
-        const navEl = el.querySelector('ul.nav');
-        const count = navEl ? navEl.querySelectorAll('.nav-item').length : 0;
-        const t = genVerticalTabItem(parentId, count + 1);
-        return { html: t.nav + '\n<!-- TAB CONTENT -->\n' + t.content, label: 'Vertical Tab (nav + content)', tabType: 'vertical', parts: t };
-      }
-      case 'Flipcards': {
-        const count = el.querySelectorAll('.flip-card-container').length;
-        return { html: genFlipcard(count), label: 'Flipcard', tabType: null };
-      }
-      case 'Image Carousel': {
-        const inner = el.querySelector('.carousel-inner');
-        const count = inner ? inner.querySelectorAll('.carousel-item').length : 0;
-        return { html: genCarouselSlide(parentId, count), label: 'Image Carousel Slide', tabType: null };
-      }
-      case 'Text Carousel': {
-        const inner = el.querySelector('.carousel-inner');
-        const count = inner ? inner.querySelectorAll('.carousel-item').length : 0;
-        return { html: genTextCarouselSlide(parentId, count), label: 'Text Carousel Slide', tabType: null };
-      }
-      case 'Click and Reveal':
-        return { html: genRevealItem(), label: 'Reveal Item', tabType: null };
-      case 'Reveal Table':
-        return { html: genRevealTableRow(), label: 'Reveal Table Row', tabType: null };
-      case 'Icon List':
-        return { html: genIconListItem(), label: 'Icon List Item', tabType: null };
-      default:
-        return null;
+  function undoLast() {
+    const ed = getTinyEditor();
+    if (!ed || !lastUndo) return;
+    if (lastUndo.page !== currentPageKey() || ed.getContent() !== lastUndo.after) {
+      toast('The page has changed since then. Use Snapshots on the Tools tab', 'warn');
+      lastUndo = null; refreshUndoBar(); return;
     }
+    ed.setContent(lastUndo.before);
+    ed.setDirty(true);
+    ed.dispatch('input');
+    toast(`Undone: ${lastUndo.label}`, 'success');
+    lastUndo = null;
+    syncTinyRefs();
+    afterChange();
+  }
+
+  function refreshUndoBar() {
+    const bar = document.getElementById('bb-tk-undo');
+    if (!bar) return;
+    bar.style.display = lastUndo ? 'flex' : 'none';
+    if (lastUndo) bar.querySelector('span').textContent = lastUndo.label;
+  }
+
+  // Innermost detected component containing `node`.
+  function componentAt(node) {
+    let el = node && node.nodeType === 3 ? node.parentElement : node;
+    if (!el) return null;
+    const comps = detectComponents();
+    for (; el && el !== tinyDoc.body; el = el.parentElement) {
+      const hit = comps.find(c => c.el === el);
+      if (hit) return hit;
+      // a horizontal tab pane sits beside its <ul>, not inside it
+      if (el.matches('.tab-content') && el.parentElement) {
+        const owner = comps.find(c => c.detector.paneOutside && c.el.parentElement === el.parentElement);
+        if (owner) return owner;
+      }
+    }
+    return null;
+  }
+
+  function selectComponent(comp) {
+    if (!comp) return;
+    selected = { el: comp.el, type: comp.type, index: detectComponents().findIndex(c => c.el === comp.el) };
+    editSignature = '';
+    if (activeTab() === 'edit') refreshEditPanel();
+  }
+
+  // The selected component, re-found if the editor content was rebuilt.
+  function selectedComponent() {
+    if (!selected) return null;
+    const comps = detectComponents();
+    let comp = comps.find(c => c.el === selected.el);
+    if (!comp) {
+      const again = comps[selected.index];
+      if (again && again.type === selected.type) { comp = again; selected.el = again.el; }
+    }
+    return comp || null;
+  }
+
+  function openEdit(comp) {
+    setMinimized(false);
+    selectComponent(comp);
+    showTab('edit');
+    try { comp.el.scrollIntoView({ block: 'nearest' }); } catch {}
+  }
+
+  function openAdd(point) {
+    setMinimized(false);
+    showTab('add');
+    nearPoint = point || null;
+    const search = document.getElementById('bb-tk-add-search');
+    if (search) search.focus();
+    if (point) toast('Choose a component. The nearest spot will be highlighted', 'success');
+  }
+
+  // Click and Escape handling inside the editor; safe to call repeatedly.
+  const wiredDocs = new WeakSet();
+  function attachEditorListeners() {
+    syncTinyRefs();
+    if (!tinyDoc || wiredDocs.has(tinyDoc)) return;
+    wiredDocs.add(tinyDoc);
+    tinyDoc.addEventListener('click', e => {
+      if (placing || e.altKey) return;
+      const comp = componentAt(e.target);
+      if (comp) selectComponent(comp);
+    }, true);
+    tinyDoc.addEventListener('keydown', escPlacement, true);
+  }
+
+  // ─── ON-SCREEN GEOMETRY AND HOVER OUTLINES ──────────────────────────────────
+  // Everything here is drawn in the toolkit's own document, over the editor, so
+  // none of it can ever be saved into the page.
+  function frameBox() {
+    const f = tinyFrame.getBoundingClientRect();
+    return { left: f.left, top: f.top, right: f.right, bottom: f.bottom };
+  }
+  function screenRect(el) {
+    const r = el.getBoundingClientRect(), f = frameBox();
+    return { left: r.left + f.left, top: r.top + f.top, right: r.right + f.left, bottom: r.bottom + f.top, width: r.width, height: r.height };
+  }
+  const isShown = el => el.getClientRects().length > 0 && el.getBoundingClientRect().height > 0;
+
+  function overlayLayer(id) {
+    let layer = document.getElementById(id);
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.id = id;
+      document.body.appendChild(layer);
+    }
+    return layer;
+  }
+
+  function hideOutlines() {
+    const layer = document.getElementById('bb-ol-layer');
+    if (layer) layer.remove();
+  }
+
+  // els: elements to outline. text: label. danger: red instead of amber.
+  function showOutlines(els, text, danger) {
+    hideOutlines();
+    syncTinyRefs();
+    if (!tinyFrame) return;
+    const list = (els || []).filter(el => el && el.isConnected && isShown(el));
+    if (!list.length) return;
+    const layer = overlayLayer('bb-ol-layer');
+    const f = frameBox();
+    list.forEach((el, i) => {
+      const r = screenRect(el);
+      const top = Math.max(r.top, f.top), bottom = Math.min(r.bottom, f.bottom);
+      if (bottom <= top) return;
+      const box = document.createElement('div');
+      box.className = 'bb-ol' + (danger ? ' bb-ol-danger' : '');
+      Object.assign(box.style, { left: r.left + 'px', top: top + 'px', width: r.width + 'px', height: (bottom - top) + 'px' });
+      if (!i && text) {
+        const tag = document.createElement('span');
+        tag.textContent = text;
+        box.appendChild(tag);
+      }
+      layer.appendChild(box);
+    });
+  }
+
+  // A line along one edge of a box, used for table row/column previews.
+  function showEdgeLine(box, edge, text) {
+    hideOutlines();
+    const layer = overlayLayer('bb-ol-layer');
+    const line = document.createElement('div');
+    line.className = 'bb-ol-line';
+    const across = edge === 'top' || edge === 'bottom';
+    Object.assign(line.style, across
+      ? { left: box.left + 'px', width: (box.right - box.left) + 'px', top: (box[edge] - 3) + 'px', height: '6px' }
+      : { top: box.top + 'px', height: (box.bottom - box.top) + 'px', left: (box[edge] - 3) + 'px', width: '6px' });
+    const tag = document.createElement('span');
+    tag.textContent = text;
+    line.appendChild(tag);
+    layer.appendChild(line);
+  }
+
+  function hoverPreview(btn, show) {
+    const on = () => { try { show(); } catch (err) { dbg('hover preview failed', err); } };
+    btn.addEventListener('mouseenter', on);
+    btn.addEventListener('focus', on);
+    btn.addEventListener('mouseleave', hideOutlines);
+    btn.addEventListener('blur', hideOutlines);
+  }
+
+  // ─── PLACEMENT MARKERS ──────────────────────────────────────────────────────
+  // One engine for new rows, library components, saved snippets, copied
+  // components and new component items. Pick what to add, then click a marker.
+  //   { kind: 'block', label, html, rowOnly }   html is a complete row
+  //   { kind: 'item',  label, comp }            comp comes from detectComponents()
+  function startPlacement(spec) {
+    cancelPlacement();
+    syncTinyRefs();
+    if (!tinyDoc || !tinyFrame) { toast('Editor not found', 'error'); return; }
+    placing = Object.assign({ page: currentPageKey(), near: nearPoint, hover: null, signature: '' }, spec);
+    nearPoint = null;
+    overlayLayer('bb-mk-layer');
+    if (placing.kind === 'block') {
+      const ghost = overlayLayer('bb-mk-ghost');
+      ghost.innerHTML = '<b></b><iframe sandbox="allow-same-origin" title="Preview of what will be inserted" tabindex="-1"></iframe>';
+      ghost.querySelector('b').textContent = `${placing.label} goes here`;
+      const tmp = tinyDoc.createElement('div');
+      tmp.innerHTML = placing.html.trim();
+      ghost.querySelector('iframe').srcdoc = previewFrameDoc([tmp.firstElementChild]);
+      ghost.style.display = 'none';
+    }
+    placing.timer = setInterval(drawMarkers, 200);
+    placing.win = tinyWin;
+    placing.win.addEventListener('scroll', drawMarkers, true);
+    window.addEventListener('scroll', drawMarkers, true);
+    window.addEventListener('resize', drawMarkers);
+    document.addEventListener('keydown', escPlacement, true);
+    refreshPlacingBox();
+    drawMarkers();
+  }
+
+  function cancelPlacement() {
+    if (!placing) return;
+    clearInterval(placing.timer);
+    try { placing.win.removeEventListener('scroll', drawMarkers, true); } catch {}
+    window.removeEventListener('scroll', drawMarkers, true);
+    window.removeEventListener('resize', drawMarkers);
+    document.removeEventListener('keydown', escPlacement, true);
+    ['bb-mk-layer', 'bb-mk-ghost'].forEach(id => document.getElementById(id)?.remove());
+    placing = null;
+    refreshPlacingBox();
+  }
+
+  function escPlacement(e) { if (e.key === 'Escape' && placing) { e.preventDefault(); cancelPlacement(); } }
+
+  function refreshPlacingBox() {
+    document.querySelectorAll('.bb-placing').forEach(box => {
+      const mine = placing && box.dataset.kind === placing.kind;
+      box.style.display = mine ? 'block' : 'none';
+      if (mine) box.querySelector('span').textContent = `Adding: ${placing.label}. Point at a + marker on the page, then click it.`;
+    });
+    document.querySelectorAll('.bb-add-pick, .bb-add-style').forEach(b => b.classList.toggle('is-picked', !!placing && (b.dataset.names || '').split('|').includes(placing.label)));
+  }
+
+  function contentChildren(el) {
+    return Array.from(el.children).filter(c => !c.matches('.deletion-guard, [data-mce-bogus], br') && isShown(c));
+  }
+
+  // Gaps before, between and after the visible children of `parent`.
+  function gapsIn(parent, mode) {
+    const kids = contentChildren(parent);
+    const box = screenRect(parent);
+    if (!kids.length) {
+      return [{ mode, parent, ref: null, x: box.left, w: box.width, y: box.top + box.height / 2 }];
+    }
+    const rects = kids.map(screenRect);
+    return rects.concat([null]).map((r, i) => {
+      const prev = rects[i - 1];
+      const y = !prev ? r.top : !r ? prev.bottom : (prev.bottom + r.top) / 2;
+      return { mode, parent, ref: kids[i] || null, x: box.left, w: box.width, y };
+    });
+  }
+
+  function itemsOf(comp) {
+    const { itemSel, items, owner } = comp.detector;
+    if (!items) return [];
+    // Leave out items that belong to a component nested inside this one.
+    return items.find(comp.el, itemSel).filter(i => !owner || i.closest(owner) === comp.el);
+  }
+
+  function placementTargets() {
+    const body = tinyDoc.body;
+    if (placing.kind === 'item') {
+      const items = itemsOf(placing.comp);
+      const shown = items.filter(isShown);
+      if (!shown.length) return [];
+      const rects = items.map(i => isShown(i) ? screenRect(i) : null);
+      const sideBySide = shown.length > 1
+        ? Math.abs(screenRect(shown[0]).top - screenRect(shown[1]).top) < 8
+        : placing.comp.detector.items.sideBySide;
+      const out = [];
+      for (let i = 0; i <= items.length; i++) {
+        const next = rects[i], prev = rects[i - 1];
+        const r = next || prev;
+        if (!r) continue;
+        const target = { mode: 'item', index: i, ref: items[i] || null };
+        if (sideBySide) out.push(Object.assign(target, { vertical: true, x: next ? next.left : prev.right, y: r.top, h: r.height }));
+        else out.push(Object.assign(target, { x: r.left, w: r.width, y: !prev ? next.top : !next ? prev.bottom : (prev.bottom + next.top) / 2 }));
+      }
+      return out;
+    }
+    const container = body.querySelector('.container') || body;
+    const out = gapsIn(container, 'row');
+    if (!placing.rowOnly) {
+      body.querySelectorAll('.editable-row-content, ' + CONTENT_SLOT_SEL).forEach(slot => {
+        if (slot.matches('.deletion-guard') || slot.closest('button') || !isShown(slot)) return;
+        gapsIn(slot, 'inside').forEach(g => {
+          if (!out.some(o => o.mode === 'inside' && Math.abs(o.y - g.y) < 14 && Math.abs(o.x - g.x) < 60)) out.push(g);
+        });
+      });
+    }
+    return out;
+  }
+
+  function drawMarkers() {
+    if (!placing) return;
+    if (placing.page !== currentPageKey() || !syncTinyRefs() || !tinyFrame || (placing.comp && !placing.comp.el.isConnected)) { cancelPlacement(); return; }
+    const layer = overlayLayer('bb-mk-layer');
+    const targets = placementTargets();
+    const f = frameBox();
+    const visible = targets.filter(t => {
+      const bottom = t.vertical ? t.y + t.h : t.y;
+      return bottom >= Math.max(0, f.top) - 2 && t.y <= Math.min(window.innerHeight, f.bottom) + 2;
+    });
+    placing.targets = visible;
+    // "+ Add component" from the right-click menu: highlight the closest spot.
+    if (placing.near && visible.length) {
+      const px = placing.near.x + f.left, py = placing.near.y + f.top;
+      let best = 0, bestD = Infinity;
+      visible.forEach((t, i) => {
+        const d = Math.abs(t.y - py) + (t.mode === 'row' ? 1 : 0) + (px < t.x || px > t.x + (t.w || 0) ? 200 : 0);
+        if (d < bestD) { bestD = d; best = i; }
+      });
+      placing.hover = best;
+      placing.near = null;
+    }
+    const signature = JSON.stringify(visible.map(t => [t.mode, Math.round(t.x), Math.round(t.y), Math.round(t.w || t.h)]));
+    if (signature !== placing.signature) {
+      placing.signature = signature;
+      layer.innerHTML = '';
+      if (placing.hover >= visible.length) placing.hover = null;
+      visible.forEach((t, i) => {
+        const m = document.createElement('div');
+        m.className = `bb-mk bb-mk-${t.mode}${t.vertical ? ' bb-mk-v' : ''}`;
+        Object.assign(m.style, t.vertical
+          ? { left: (t.x - 12) + 'px', top: t.y + 'px', height: t.h + 'px' }
+          : { left: t.x + 'px', top: (t.y - 12) + 'px', width: t.w + 'px' });
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        if (t.mode === 'inside') btn.className = 'bb-mk-inside-btn';
+        const text = t.mode === 'row' ? 'New row here' : t.mode === 'inside' ? 'Inside' : 'Item here';
+        // Inside positions show as a plain line; the label appears on hover or focus.
+        const caption = document.createElement('span');
+        caption.textContent = t.vertical ? '+' : '+ ' + text;
+        btn.appendChild(caption);
+        btn.setAttribute('aria-label', `${text}: ${placing.label}, position ${i + 1}`);
+        const hover = () => { placing.hover = i; paintHover(); };
+        btn.addEventListener('mouseenter', hover);
+        btn.addEventListener('focus', hover);
+        btn.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); placeAt(placing.targets[i]); });
+        m.appendChild(btn);
+        layer.appendChild(m);
+      });
+    }
+    paintHover();
+  }
+
+  function paintHover() {
+    const layer = document.getElementById('bb-mk-layer');
+    if (!layer || !placing) return;
+    Array.from(layer.children).forEach((m, i) => m.classList.toggle('is-on', i === placing.hover));
+    const ghost = document.getElementById('bb-mk-ghost');
+    if (!ghost) return;
+    const t = placing.hover == null ? null : placing.targets[placing.hover];
+    ghost.style.display = t ? 'block' : 'none';
+    if (!t) return;
+    const width = 340, height = 200;
+    ghost.style.left = Math.max(8, Math.min(t.x + (t.w || 0) - width, window.innerWidth - width - 8)) + 'px';
+    ghost.style.top = (t.y + 18 + height > window.innerHeight ? Math.max(8, t.y - height - 18) : t.y + 18) + 'px';
+  }
+
+  function placeAt(t) {
+    if (!placing || !t) return;
+    const spec = placing;
+    if (t.parent && (!t.parent.isConnected || (t.ref && t.ref.parentNode !== t.parent))) { placing.signature = ''; drawMarkers(); return; }
+    let added = null;
+    cancelPlacement();
+    const done = track(`Added ${spec.label}`, () => {
+      const ed = getTinyEditor();
+      const original = ed.getContent();
+      const ok = tinyWrite(() => {
+        if (spec.kind === 'item') { added = insertItem(spec.comp, t.index); return; }
+        const tmp = tinyDoc.createElement('div');
+        tmp.innerHTML = spec.html.trim();
+        added = t.mode === 'row' ? tmp.firstElementChild : extractShellComponent(spec.html);
+        t.parent.insertBefore(added, t.ref);
+        if (t.mode === 'inside') spaceBelow(added);
+      }, 'place ' + spec.label, { ungated: true });
+      if (!ok) { ed.setContent(original); added = null; }
+    });
+    if (!done || !added) { toast(`Could not add ${spec.label}`, 'error'); return; }
+    toast(`✓ ${spec.label} added`, 'success');
+    try { added.scrollIntoView({ block: 'nearest' }); } catch {}
+    showOutlines([added], 'Just added');
+    setTimeout(hideOutlines, 2000);
+  }
+
+  // Components often lose their bottom margin when nested (they become a
+  // :last-child inside their own wrapper). If content follows and touches the
+  // new element, give it Bootstrap's mb-4 so no manual line breaks are needed.
+  function spaceBelow(el) {
+    let next = el.nextSibling;
+    while (next && !(next.nodeType === 1 ? isShown(next) && !next.matches('.deletion-guard, [data-mce-bogus], br') : next.nodeType === 3 && next.textContent.trim())) next = next.nextSibling;
+    if (!next) return;
+    const range = tinyDoc.createRange();
+    range.selectNode(next);
+    if (range.getBoundingClientRect().top - el.getBoundingClientRect().bottom < 8) el.classList.add('mb-4');
+  }
+
+  // Append one item with appendOneItem(), then move it to `index`.
+  function insertItem(comp, index) {
+    const before = itemsOf(comp);
+    if (!appendOneItem(comp.el, comp.type, comp.detector.itemSel)) throw new Error('could not append item');
+    const added = itemsOf(comp).find(i => !before.includes(i));
+    if (!added) throw new Error('new item not found in this component');
+    const ref = before[index];
+    if (!ref) return added;
+    ref.parentNode.insertBefore(added, ref);
+    comp.detector.items.placed(comp.el, added, ref);
+    return added;
+  }
+
+  // Turn copied or saved HTML into a placement. Whole rows can only go between
+  // rows; single components can also go inside a content area.
+  function placementFromHtml(label, html) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = String(html).trim();
+    let root = tmp.firstElementChild;
+    if (!root) { toast('Nothing to insert', 'warn'); return; }
+    if (root.matches('div[contenteditable="false"]:not([class])') && root.children.length === 1) root = root.firstElementChild;
+    if (root.matches('.row')) { startPlacement({ kind: 'block', label, html: root.outerHTML, rowOnly: true }); return; }
+    startPlacement({ kind: 'block', label, html: TPL.wrapRow(tmp.firstElementChild.outerHTML), rowOnly: false });
   }
 
   // ─── MAIN PANEL UI ─────────────────────────────────────────────────────────
@@ -2188,6 +2751,7 @@
 
     const panel = document.createElement('div');
     panel.id = 'bb-toolkit-panel';
+    const placingBox = kind => `<div class="bb-placing" data-kind="${kind}" style="display:none;"><span></span><button class="bb-btn bb-btn-goto">Cancel (Esc)</button></div>`;
     panel.innerHTML = `
       <div id="bb-tk-header">
         <span id="bb-tk-title">🧱 Edit Toolkit</span>
@@ -2196,49 +2760,55 @@
         <button id="bb-tk-min" title="Minimise to a bar">⟨</button>
       </div>
       <div id="bb-tk-body">
-        <div id="bb-tk-tabs">
-          <button class="bb-tab active" data-tab="components">Components</button>
-          <button class="bb-tab" data-tab="audit">Audit</button>
-          <button class="bb-tab" data-tab="history">History</button>
-          <button class="bb-tab" data-tab="replacements">Replaces</button>
+        <div id="bb-tk-tabs" role="tablist">
+          <button class="bb-tab active" role="tab" aria-selected="true" data-tab="tools">Tools</button>
+          <button class="bb-tab" role="tab" aria-selected="false" data-tab="add">Add</button>
+          <button class="bb-tab" role="tab" aria-selected="false" data-tab="edit">Edit</button>
+          <button class="bb-tab" role="tab" aria-selected="false" data-tab="audit">Audit</button>
+          <button class="bb-tab" role="tab" aria-selected="false" data-tab="replacements">Replaces</button>
         </div>
+        <div id="bb-tk-undo" style="display:none;"><span></span><button class="bb-btn bb-btn-goto">Undo</button></div>
         <div id="bb-tk-panels">
-          <div id="bb-tk-components" class="bb-tabpanel active">
-            <p class="bb-hint">Components on this page. <b>⟳ +1</b> adds an item directly into the live component.<br>
-            <b>Alt+right-click</b> in the editor for BB actions (plain right-click = normal TinyMCE menu):<br>
-            <b>cell(s)</b> → table colours/structure · <b>selected text</b> → wrap / 2-columns · <b>component</b> → convert · <b>icon</b> → swap · <b>image</b> → figure/decorative · <b>link</b> → tracking/new-tab · <b>YouTube</b> → privacy · <b>PDF</b> → download link · <b>row</b> → colour / insert / PDF / snippet · <b>gap</b> → insert row.</p>
-            <button id="bb-tk-fix" class="bb-btn bb-btn-fix" style="margin:0 0 10px;">🔧 Check &amp; fix page issues</button>
-            <button id="bb-tk-insert-row" class="bb-btn bb-btn-plus" style="margin:0 0 8px;">+ Insert row at cursor</button>
-            <button id="bb-tk-outline" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">🗂 Heading outline</button>
-            <button id="bb-tk-replace" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">🔎 Find &amp; replace</button>
-            <button id="bb-tk-comp-rule-run" class="bb-btn bb-btn-fix" style="margin:0 0 8px;" title="Run every ticked rule from the Replaces tab on this page (snapshot saved first)">▶ Run ticked replaces</button>
-            <button id="bb-tk-citations" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">📎 Link DOI / PMID citations</button>
-            <button id="bb-tk-audit-launch" class="bb-btn bb-btn-goto" style="margin:0 0 8px;">🔍 Open Content Audit (view mode)</button>
-            <button id="bb-tk-save-next" class="bb-btn bb-btn-goto" style="margin:0 0 8px;" title="Save this page and jump straight to the next item in the course TOC">➡️ Save &amp; Next</button>
+          <div id="bb-tk-tools" class="bb-tabpanel active">
+            <button id="bb-tk-add" class="bb-btn bb-btn-plus bb-btn-wide">+ Add component</button>
+            <button id="bb-tk-fix" class="bb-btn bb-btn-fix bb-btn-wide">🔧 Check &amp; fix page issues</button>
+            <div class="bb-grid">
+              <button id="bb-tk-outline" class="bb-btn bb-btn-goto">🗂 Heading outline</button>
+              <button id="bb-tk-comp-rule-run" class="bb-btn bb-btn-goto" title="Run every ticked rule from the Replaces tab (preview first)">▶ Run replaces</button>
+              <button id="bb-tk-citations" class="bb-btn bb-btn-goto">📎 Link DOI / PMID</button>
+              <button id="bb-tk-audit-launch" class="bb-btn bb-btn-goto" title="Open the Content Audit in view mode">🔍 Content audit</button>
+              <button id="bb-tk-snapshot" class="bb-btn bb-btn-goto" title="Save a manual snapshot of the current editor content">📸 Snapshot now</button>
+              <button id="bb-tk-snapshots" class="bb-btn bb-btn-goto" title="Preview and restore snapshots of this page">🗂 Snapshots</button>
+            </div>
+            <button id="bb-tk-save-next" class="bb-btn bb-btn-goto bb-btn-wide" title="Save this page and jump straight to the next item in the course TOC">➡️ Save &amp; Next</button>
             <div id="bb-tk-audit-banner" style="display:none;"></div>
             <div id="bb-tk-wordcount" class="bb-wordcount" title="Words / reading time in the editor content">—</div>
-            <div class="bb-tk-toolrow">
-              <button id="bb-tk-snapshot" class="bb-btn bb-btn-goto" title="Save a manual snapshot of the current editor content">📸 Snapshot now</button>
-              <button id="bb-tk-snapshots" class="bb-btn bb-btn-goto" title="View and restore saved snapshots">🗂 Snapshots</button>
-            </div>
+            <div class="bb-snip-divider">On this page</div>
             <div id="bb-tk-comp-list"></div>
+            <p class="bb-hint">Alt+right-click in the editor for more actions. A plain right-click opens the normal editor menu.</p>
+          </div>
+          <div id="bb-tk-add" class="bb-tabpanel">
+            <input type="search" id="bb-tk-add-search" class="bb-fr-input" placeholder="Search components, e.g. tabs, table" aria-label="Search components">
+            ${placingBox('block')}
+            <div id="bb-tk-add-list"></div>
+            <div class="bb-snip-divider">Recently copied</div>
+            <div id="bb-tk-hist-list"></div>
+            <div class="bb-snip-divider">⭐ Saved snippets</div>
+            <div id="bb-tk-snip-list"></div>
+          </div>
+          <div id="bb-tk-edit" class="bb-tabpanel">
+            ${placingBox('item')}
+            <div id="bb-tk-edit-body"></div>
           </div>
           <div id="bb-tk-audit" class="bb-tabpanel">
             <p class="bb-hint">Content quality checks. Click an item to highlight it in the editor.</p>
             <div id="bb-tk-audit-list"></div>
           </div>
-          <div id="bb-tk-history" class="bb-tabpanel">
-            <p class="bb-hint">Last ${HISTORY_MAX} components copied from the Block Builder.</p>
-            <div id="bb-tk-hist-list"></div>
-            <div class="bb-snip-divider">⭐ Saved snippets</div>
-            <p class="bb-hint">Reusable rows you saved. Alt+right-click a row → “Save row as snippet”.</p>
-            <div id="bb-tk-snip-list"></div>
-          </div>
           <div id="bb-tk-replacements" class="bb-tabpanel">
             <p class="bb-hint">Saved find/replace rules. Ticked rules run from here and also appear in <b>Check &amp; fix page issues</b>. The number is the match count on this page. Rules run top to bottom.</p>
             <div class="bb-tk-toolrow">
               <button id="bb-tk-rule-add" class="bb-btn bb-btn-plus">+ Add rule</button>
-              <button id="bb-tk-rule-run" class="bb-btn bb-btn-fix" title="Run every ticked rule on this page (snapshot saved first)">▶ Run ticked</button>
+              <button id="bb-tk-rule-run" class="bb-btn bb-btn-fix" title="Run every ticked rule on this page (preview first)">▶ Run ticked</button>
             </div>
             <div class="bb-tk-toolrow">
               <button id="bb-tk-rule-export" class="bb-btn bb-btn-goto">Export</button>
@@ -2248,10 +2818,12 @@
           </div>
         </div>
         <div id="bb-tk-footer">
-          <div class="bb-shortcut-hint" title="Press Alt+B, release, then the action key">⌨ Alt+B then: R row · F fix · M min</div>
+          <div class="bb-shortcut-hint" title="Press Alt+B, release, then the action key">⌨ Alt+B then: R empty row · F fix · M min</div>
         </div>
       </div>
     `;
+    // The "+ Add component" button and the Add panel need different ids.
+    panel.querySelector('button#bb-tk-add').id = 'bb-tk-add-btn';
 
     // Resize handle (right edge of the docked pane).
     const handle = document.createElement('div');
@@ -2278,36 +2850,22 @@
 
     injectPanelStyles();
 
+    // Every button that needs the editor goes through this.
+    const on = (sel, fn) => panel.querySelector(sel).addEventListener('click', () => {
+      syncTinyRefs();
+      if (!tinyDoc) { toast('Editor not found', 'error'); return; }
+      fn();
+    });
+    on('#bb-tk-add-btn', () => openAdd());
+    on('#bb-tk-fix', runFixPage);
+    on('#bb-tk-outline', openOutlinePanel);
+    on('#bb-tk-citations', openCitationsPanel);
+    on('#bb-tk-snapshot', () => takeSnapshot('manual'));
+    on('#bb-tk-snapshots', showSnapshots);
+    on('#bb-tk-comp-rule-run', () => runRulesNow(loadRules().filter(r => r.enabled)));
+
     const saveNextBtn = panel.querySelector('#bb-tk-save-next');
-    if (saveNextBtn) saveNextBtn.addEventListener('click', () => SaveNext.saveAndNext(saveNextBtn));
-
-    // Insert-row-at-cursor button — opens the colour menu near the panel button,
-    // inserting at wherever the caret currently sits in the editor.
-    const insRowBtn = panel.querySelector('#bb-tk-insert-row');
-    if (insRowBtn) {
-      insRowBtn.addEventListener('click', () => {
-        syncTinyRefs();
-        if (!tinyDoc) { toast('Editor not found', 'error'); return; }
-        const r = insRowBtn.getBoundingClientRect();
-        // Page coords (absolute=true); caret-based insertion (anchorRow=null).
-        openInsertRowMenu(r.left, r.bottom + 4, null, null, true);
-      });
-    }
-
-    const fixBtn = panel.querySelector('#bb-tk-fix');
-    if (fixBtn) {
-      fixBtn.addEventListener('click', () => {
-        syncTinyRefs();
-        if (!tinyDoc) { toast('Editor not found', 'error'); return; }
-        runFixPage();
-      });
-    }
-
-    // Snapshot controls.
-    const snapBtn = panel.querySelector('#bb-tk-snapshot');
-    if (snapBtn) snapBtn.addEventListener('click', () => { takeSnapshot('manual'); });
-    const snapsBtn = panel.querySelector('#bb-tk-snapshots');
-    if (snapsBtn) snapsBtn.addEventListener('click', () => { showSnapshots(); });
+    saveNextBtn.addEventListener('click', () => SaveNext.saveAndNext(saveNextBtn));
 
     // The Audit Toolkit is now view-mode-only (it never mounts on an /edit/
     // URL), so there's nothing to call in-place any more — open this
@@ -2315,47 +2873,25 @@
     // right-docked bar and runs a fresh scan. Quizzes/discussions/etc. are
     // out of scope and return null here — this file/unit-only restriction
     // is deliberate, not a bug.
-    const auditBtn = panel.querySelector('#bb-tk-audit-launch');
-    if (auditBtn) {
-      auditBtn.addEventListener('click', () => {
-        const viewUrl = S ? S.editUrlToViewUrl(location.pathname) : null;
-        if (!viewUrl) { toast('Could not identify this topic (only file topics and unit pages are audited)', 'warn'); return; }
-        window.open(viewUrl, '_blank');
-      });
-    }
-
-    const outlineBtn = panel.querySelector('#bb-tk-outline');
-    if (outlineBtn) outlineBtn.addEventListener('click', () => { syncTinyRefs(); if (!tinyDoc) { toast('Editor not found', 'error'); return; } openOutlinePanel(); });
-
-    const replaceBtn = panel.querySelector('#bb-tk-replace');
-    if (replaceBtn) replaceBtn.addEventListener('click', () => { syncTinyRefs(); if (!tinyDoc) { toast('Editor not found', 'error'); return; } openFindReplacePanel(); });
-
-    const citeBtn = panel.querySelector('#bb-tk-citations');
-    if (citeBtn) citeBtn.addEventListener('click', () => { syncTinyRefs(); if (!tinyDoc) { toast('Editor not found', 'error'); return; } openCitationsPanel(); });
-
-    // Tab switching
-    panel.querySelectorAll('.bb-tab').forEach(btn => {
-      btn.addEventListener('click', () => {
-        panel.querySelectorAll('.bb-tab').forEach(b => b.classList.remove('active'));
-        panel.querySelectorAll('.bb-tabpanel').forEach(p => p.classList.remove('active'));
-        btn.classList.add('active');
-        panel.querySelector(`#bb-tk-${btn.dataset.tab}`).classList.add('active');
-        if (btn.dataset.tab === 'components') refreshComponentList();
-        if (btn.dataset.tab === 'audit') refreshAuditList();
-        if (btn.dataset.tab === 'history') { refreshHistoryList(); refreshSnippetList(); }
-        if (btn.dataset.tab === 'replacements') refreshRulesList();
-      });
+    panel.querySelector('#bb-tk-audit-launch').addEventListener('click', () => {
+      const viewUrl = S ? S.editUrlToViewUrl(location.pathname) : null;
+      if (!viewUrl) { toast('Could not identify this topic (only file topics and unit pages are audited)', 'warn'); return; }
+      window.open(viewUrl, '_blank');
     });
+
+    panel.querySelectorAll('.bb-tab').forEach(btn => btn.addEventListener('click', () => showTab(btn.dataset.tab)));
+    panel.querySelectorAll('.bb-placing button').forEach(btn => btn.addEventListener('click', cancelPlacement));
+    panel.querySelector('#bb-tk-undo button').addEventListener('click', undoLast);
+    panel.querySelector('#bb-tk-add-search').addEventListener('input', e => { addSearch = e.target.value; refreshAddList(); });
 
     // Replaces tab buttons
     panel.querySelector('#bb-tk-rule-add').addEventListener('click', () => { syncTinyRefs(); openRuleEditor(null); });
     panel.querySelector('#bb-tk-rule-run').addEventListener('click', () => runRulesNow(loadRules().filter(r => r.enabled)));
-    panel.querySelector('#bb-tk-comp-rule-run').addEventListener('click', () => runRulesNow(loadRules().filter(r => r.enabled)));
     panel.querySelector('#bb-tk-rule-export').addEventListener('click', openRulesExport);
     panel.querySelector('#bb-tk-rule-import').addEventListener('click', openRulesImport);
 
     // Minimise to / restore from the thin left bar.
-    panel.querySelector('#bb-tk-min').addEventListener('click', () => setMinimized(true));
+    panel.querySelector('#bb-tk-min').addEventListener('click', () => { cancelPlacement(); setMinimized(true); });
     panel.querySelector('#bb-tk-settings').addEventListener('click', openSettingsModal);
 
     // Edge-drag to resize the docked pane width (persisted).
@@ -2397,183 +2933,340 @@
     try { GM_setValue('bb-tk-minimized', min ? '1' : '0'); } catch {}
   }
 
-  // Component types the +1/-1/dup item controls apply to. Shared between the
-  // docked panel list and the Alt+right-click component context menu.
-  const COMP_NO_ADD_TYPES = ['Icon Card', 'Image', 'Image Column', 'Click and Reveal'];
-  const COMP_REPLACEABLE_TYPES = ['Accordion', 'Numbered Accordion', 'Icon Accordion',
-                       'Horizontal Tabs', 'Vertical Tabs', 'Flipcards',
-                       'Text Carousel', 'Image Carousel', 'Reveal Table', 'Icon List', 'Timeline'];
+  function panelButton(label, cls, fn) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'bb-btn ' + cls;
+    b.textContent = label;
+    b.addEventListener('click', fn);
+    return b;
+  }
+  function panelBlock(parent, cls, text) {
+    const d = document.createElement('div');
+    d.className = cls;
+    if (text) d.textContent = text;
+    parent.appendChild(d);
+    return d;
+  }
 
+  // ── Tools tab: "On this page" ──
   function refreshComponentList() {
     const list = document.getElementById('bb-tk-comp-list');
     if (!list) return;
     list.innerHTML = '';
-
-    if (!tinyDoc) {
-      list.innerHTML = '<p class="bb-hint" style="color:#dc3545">TinyMCE not found — open the page editor.</p>';
-      return;
-    }
-
+    if (!tinyDoc) { panelBlock(list, 'bb-hint', 'TinyMCE not found. Open the page editor.'); return; }
     const components = detectComponents();
-    if (!components.length) {
-      list.innerHTML = '<p class="bb-hint">No components detected yet.</p>';
-      return;
-    }
-
+    if (!components.length) { panelBlock(list, 'bb-hint', 'No components detected yet.'); return; }
     components.forEach(comp => {
-      const row = document.createElement('div');
-      row.className = 'bb-comp-row';
-
-      const label = document.createElement('span');
-      label.className = 'bb-comp-label';
-      label.textContent = comp.count !== null ? `${comp.type} (${comp.count})` : comp.type;
-
-      const actions = document.createElement('span');
-      actions.className = 'bb-comp-actions';
-
-      // Component item-adding buttons
-      const noAddTypes = COMP_NO_ADD_TYPES;
-      const replaceable = COMP_REPLACEABLE_TYPES;
-
-      if (!noAddTypes.includes(comp.type)) {
-        // PRIMARY: replace-whole-component with +1 item, as a pasteable WYSIWYG row.
-        // This avoids the fragile HTML-source-view cursor placement entirely.
-        if (replaceable.includes(comp.type)) {
-          const replBtn = document.createElement('button');
-          replBtn.className = 'bb-btn bb-btn-plus';
-          replBtn.title = 'Add one item to this component. With Direct-write mode ON: '
-                        + 'appends straight into the live component (no paste). OFF: copies a '
-                        + 'rebuilt row to paste beside the original, then delete the old row.';
-          replBtn.textContent = '⟳ +1';
-          replBtn.addEventListener('click', () => {
-            try {
-              // Always try direct-write first — it appends straight into the live
-              // component (no paste, no chrome loss). This works even with the
-              // global Direct-write toggle off, because adding an item is safe.
-              if (addItemDirect(comp)) {
-                toast('✓ Added one item to the live component', 'success');
-                scheduleAudit();
-                refreshComponentList();
-                return;
-              }
-              // Fallback (editor not reachable): copy a rebuilt row to paste.
-              // NOTE: TinyMCE's paste filter may strip the outer row wrapper on
-              // paste; if you see that, the direct-write path above is the fix.
-              const row = buildReplacementRow(comp);
-              if (!row) { toast('Cannot rebuild this component type', 'error'); return; }
-              copyToClipboard(row);
-              toast('✓ Copied (+1 item). If the row wrapper is missing on paste, the editor API was unavailable — see console.', 'warn');
-            } catch (err) {
-              console.error('[Edit Toolkit] +1 failed', err);
-              toast('Could not add item — see console', 'error');
-            }
-          });
-          actions.appendChild(replBtn);
-
-          // −1 and dup: direct API edits (deleting/duplicating a single item
-          // mid-component is clumsy as a paste, clean as an API edit). Always
-          // shown now; if the editor API is ever unreachable they emit a clear
-          // failure toast rather than silently doing nothing.
-          if (comp.count && comp.count > 1) {
-            const delBtn = document.createElement('button');
-            delBtn.className = 'bb-btn bb-btn-goto';
-            delBtn.title = 'Delete the last item of this component (direct edit)';
-            delBtn.textContent = '−1';
-            delBtn.addEventListener('click', () => deleteLastItem(comp));
-            actions.appendChild(delBtn);
-          }
-          if (comp.count && comp.count >= 1) {
-            const dupBtn = document.createElement('button');
-            dupBtn.className = 'bb-btn bb-btn-goto';
-            dupBtn.title = 'Duplicate the last item of this component (direct edit)';
-            dupBtn.textContent = 'dup';
-            dupBtn.addEventListener('click', () => duplicateLastItem(comp));
-            actions.appendChild(dupBtn);
-          }
-        }
-
-        // SECONDARY (tabs only): individual nav / pane copies as plain text for
-        // users who prefer to hand-place in the HTML source view.
-        const isTab = comp.type === 'Horizontal Tabs' || comp.type === 'Vertical Tabs';
-        if (isTab) {
-          const navBtn = document.createElement('button');
-          navBtn.className = 'bb-btn bb-btn-goto';
-          navBtn.title = 'Advanced: copy just the tab <li> as plain text for the HTML source view';
-          navBtn.textContent = 'li';
-          navBtn.addEventListener('click', () => {
-            const result = getAddItemHTML(comp);
-            if (!result) { toast('Cannot generate item', 'error'); return; }
-            copyAsText(result.parts.nav);
-            toast('✓ Tab <li> copied (plain text) — paste in HTML view inside the nav <ul>', 'success');
-          });
-          const paneBtn = document.createElement('button');
-          paneBtn.className = 'bb-btn bb-btn-goto';
-          paneBtn.title = 'Advanced: copy just the tab pane <div> as plain text for the HTML source view';
-          paneBtn.textContent = 'pane';
-          paneBtn.addEventListener('click', () => {
-            const result = getAddItemHTML(comp);
-            if (!result) { toast('Cannot generate item', 'error'); return; }
-            copyAsText(result.parts.content);
-            toast('✓ Tab pane copied (plain text) — paste in HTML view inside tab-content', 'success');
-          });
-          actions.appendChild(navBtn);
-          actions.appendChild(paneBtn);
-        }
-      }
-
-      // Up/down arrows to move this component's ROW among the page's rows.
-      const compRow = comp.el.closest('.row.wysiwyg-mode') || comp.el.closest('.row');
-      if (compRow) {
-        const summary = rowContentSummary(compRow);
-        const multi = summary.pieces > 1;
-        if (multi) {
-          // Flag rows that hold more than just this one component, so the user
-          // knows the move carries extra content along.
-          row.classList.add('bb-comp-row-multi');
-          const bits = [];
-          if (summary.comps > 1) bits.push(`${summary.comps} components`);
-          if (summary.images) bits.push(`${summary.images} image${summary.images > 1 ? 's' : ''}`);
-          if (summary.textBlocks) bits.push(`${summary.textBlocks} text block${summary.textBlocks > 1 ? 's' : ''}`);
-          label.title = 'This row also contains: ' + bits.join(', ') + ' — moving the row moves all of it together.';
-          const flag = document.createElement('span');
-          flag.className = 'bb-multi-flag';
-          flag.textContent = '⧉';
-          flag.title = label.title;
-          label.appendChild(document.createTextNode(' '));
-          label.appendChild(flag);
-        }
-
-        const upBtn = document.createElement('button');
-        upBtn.className = 'bb-btn bb-btn-goto bb-move';
-        upBtn.textContent = '↑';
-        upBtn.title = multi ? 'Move this row up (carries all its content)' : 'Move this row up';
-        if (!rowHasSibling(compRow, -1)) upBtn.disabled = true;
-        upBtn.addEventListener('click', () => moveRow(compRow, -1));
-        actions.appendChild(upBtn);
-
-        const downBtn = document.createElement('button');
-        downBtn.className = 'bb-btn bb-btn-goto bb-move';
-        downBtn.textContent = '↓';
-        downBtn.title = multi ? 'Move this row down (carries all its content)' : 'Move this row down';
-        if (!rowHasSibling(compRow, 1)) downBtn.disabled = true;
-        downBtn.addEventListener('click', () => moveRow(compRow, 1));
-        actions.appendChild(downBtn);
-      }
-
-      // Scroll-to button
-      const scrollBtn = document.createElement('button');
-      scrollBtn.className = 'bb-btn bb-btn-goto';
-      scrollBtn.title = 'Scroll to in editor';
-      scrollBtn.textContent = '↗';
-      scrollBtn.addEventListener('click', () => {
+      const row = panelBlock(list, 'bb-comp-row');
+      const name = panelButton(comp.count !== null ? `${comp.type} (${comp.count})` : comp.type, 'bb-comp-name', () => {
         try { comp.el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
       });
-      actions.appendChild(scrollBtn);
-
-      row.appendChild(label);
-      row.appendChild(actions);
-      list.appendChild(row);
+      name.title = 'Scroll to it in the editor';
+      hoverPreview(name, () => showOutlines([comp.el], comp.type));
+      const edit = panelButton('Edit', 'bb-btn-goto', () => openEdit(comp));
+      hoverPreview(edit, () => showOutlines([comp.el], comp.type));
+      row.append(name, edit);
     });
+  }
+
+  // ── Add tab ──
+  function refreshAddPanel() {
+    refreshAddList();
+    refreshHistoryList();
+    refreshSnippetList();
+    refreshPlacingBox();
+  }
+
+  // Empty rows are offered as one more tile, with a style per row colour.
+  function rowTile() {
+    return {
+      group: 'Other', tile: 'Empty row',
+      art: '<rect x="4" y="9" width="40" height="14" rx="2" stroke-dasharray="3 3"/>' + artPath('M24 12v8', 'M20 16h8'),
+      styles: ROW_COLOURS.map(c => ({ style: c.cls ? c.label : 'Plain', name: c.cls ? `${c.label} row` : 'Empty row', rowOnly: true, build: () => TPL.wrapRow('<p><br></p>', c.cls) })),
+    };
+  }
+
+  function placeStyle(style) {
+    syncTinyRefs();
+    if (!tinyDoc) { toast('Editor not found', 'error'); return; }
+    startPlacement({ kind: 'block', label: style.name, html: style.build(), rowOnly: !!style.rowOnly });
+  }
+
+  // One tile per registry entry. Tiles with several styles open a chooser under
+  // their row of tiles; the others start placing straight away.
+  function refreshAddList() {
+    const list = document.getElementById('bb-tk-add-list');
+    if (!list) return;
+    list.innerHTML = '';
+    const words = addSearch.trim().toLowerCase();
+    const tiles = COMPONENTS.concat(rowTile()).filter(c => !words ||
+      [c.group, c.tile].concat(c.styles.map(s => s.name)).join(' ').toLowerCase().includes(words));
+    if (!tiles.length) { panelBlock(list, 'bb-hint', 'No component matches that search.'); return; }
+    const groups = [...new Set(tiles.map(t => t.group))];
+    groups.forEach(group => {
+      panelBlock(list, 'bb-add-cat', group);
+      const members = tiles.filter(t => t.group === group);
+      for (let i = 0; i < members.length; i += 3) {
+        const row = members.slice(i, i + 3);
+        const grid = panelBlock(list, 'bb-tiles');
+        row.forEach(c => grid.appendChild(tileButton(c)));
+        const open = row.find(c => c.tile === openTile);
+        if (open) list.appendChild(styleChooser(open));
+      }
+    });
+    refreshPlacingBox();
+  }
+
+  function tileButton(c) {
+    const many = c.styles.length > 1;
+    const btn = panelButton('', 'bb-add-pick', () => {
+      if (!many) { openTile = null; refreshAddList(); placeStyle(c.styles[0]); return; }
+      cancelPlacement();
+      openTile = openTile === c.tile ? null : c.tile;
+      refreshAddList();
+      document.querySelector(`.bb-add-pick[data-tile="${c.tile}"]`)?.focus();
+    });
+    btn.dataset.tile = c.tile;
+    btn.dataset.names = c.styles.map(s => s.name).join('|');
+    btn.innerHTML = `<svg viewBox="0 0 48 32" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">${c.art}</svg><span></span>`;
+    btn.querySelector('span').textContent = c.tile;
+    if (many) {
+      btn.classList.add('bb-has-styles');
+      btn.setAttribute('aria-expanded', openTile === c.tile ? 'true' : 'false');
+    }
+    return btn;
+  }
+
+  function styleChooser(c) {
+    const box = document.createElement('div');
+    box.className = 'bb-styles';
+    panelBlock(box, 'bb-styles-title', `${c.tile}: choose a style`);
+    c.styles.forEach(style => {
+      const chip = panelButton(style.style, 'bb-add-style', () => placeStyle(style));
+      chip.dataset.names = style.name;
+      box.appendChild(chip);
+    });
+    return box;
+  }
+
+  function refreshHistoryList() {
+    const list = document.getElementById('bb-tk-hist-list');
+    if (!list) return;
+    list.innerHTML = '';
+    loadHistory();
+    if (!clipHistory.length) { panelBlock(list, 'bb-hint', 'Nothing copied yet from the Block Builder.'); return; }
+    clipHistory.forEach((item, i) => {
+      const label = item.label || `Component ${i + 1}`;
+      const row = panelBlock(list, 'bb-comp-row');
+      const name = document.createElement('span');
+      name.className = 'bb-comp-label';
+      name.textContent = label;
+      row.append(name,
+        panelButton('Place', 'bb-btn-plus', () => placementFromHtml(label, item.html)),
+        panelButton('Copy', 'bb-btn-goto', () => { copyToClipboard(item.html); toast(`✓ Copied: ${label}`, 'success'); }));
+    });
+  }
+
+  // ── Edit tab ──
+  function componentRow(el) { return el.closest('.row.wysiwyg-mode') || el.closest('.row'); }
+
+  // True when the row holds this component and nothing else.
+  function ownsRow(comp) {
+    const row = componentRow(comp.el);
+    if (!row) return false;
+    const outer = comp.el.parentElement.closest(CONTAINER_SEL);
+    if (outer && row.contains(outer)) return false;
+    const parts = componentParts(comp);
+    const onlyParts = node => [...node.childNodes].every(c => {
+      if (c.nodeType !== 1) return c.nodeType !== 3 || !c.textContent.trim();
+      if (parts.includes(c) || c.matches('.deletion-guard, [data-mce-bogus], br')) return true;
+      if (parts.some(part => c.contains(part))) return onlyParts(c);
+      return c.matches('p') && !c.textContent.trim() && !c.querySelector('img, iframe, video, table');
+    });
+    return onlyParts(row);
+  }
+
+  // Elements that disappear when the component (not its row) is removed.
+  function componentParts(comp) {
+    const parts = [comp.el];
+    if (comp.el.id) {
+      const btn = tinyDoc.querySelector(`.accordion-toggle-button[data-accordion-id="${cssEsc(comp.el.id)}"]`);
+      if (btn) parts.push(btn.closest('.d-flex.justify-content-end') || btn);
+    }
+    if (comp.detector.paneOutside) { const c = findTabContent(comp.el); if (c) parts.push(c); }
+    return parts;
+  }
+
+  function itemTitle(item, i) {
+    const h = item.querySelector('.accordion-button, .nav-link, h1, h2, h3, h4, h5, h6, td, th');
+    const text = ((h || item).textContent || '').replace(/\s+/g, ' ').trim();
+    return text ? text.slice(0, 40) : `Item ${i + 1}`;
+  }
+
+  function refreshEditPanel() {
+    const body = document.getElementById('bb-tk-edit-body');
+    if (!body) return;
+    const comp = tinyDoc ? selectedComponent() : null;
+    if (!comp) {
+      editSignature = '';
+      body.innerHTML = '';
+      panelBlock(body, 'bb-hint', 'Click a component on the page to edit it, or choose one from the list on the Tools tab.');
+      return;
+    }
+    const items = itemsOf(comp);
+    const row = componentRow(comp.el);
+    const solo = ownsRow(comp);
+    const signature = JSON.stringify([comp.type, items.map(itemTitle), solo, row && row.className, row && rowHasSibling(row, -1), row && rowHasSibling(row, 1)]);
+    if (signature === editSignature && body.__comp === comp.el) return; // avoid redrawing under the pointer
+    editSignature = signature;
+    body.__comp = comp.el;
+    body.innerHTML = '';
+    refreshPlacingBox();
+
+    panelBlock(body, 'bb-edit-title', `Editing: ${comp.type}`);
+    const show = panelButton('Show on page', 'bb-btn-goto bb-btn-wide', () => { try { comp.el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {} });
+    hoverPreview(show, () => showOutlines([comp.el], comp.type));
+    body.appendChild(show);
+
+    // Each action re-checks the element is still on the page.
+    const act = (label, fn) => () => {
+      syncTinyRefs();
+      if (!comp.el.isConnected) { editSignature = ''; refreshEditPanel(); return; }
+      cancelPlacement();
+      track(label, fn);
+    };
+    const button = (parent, label, cls, fn, preview) => {
+      const b = panelButton(label, cls, fn);
+      if (preview) hoverPreview(b, preview);
+      parent.appendChild(b);
+      return b;
+    };
+
+    if (items.length) {
+      panelBlock(body, 'bb-add-cat', 'Items');
+      items.forEach((item, i) => {
+        const line = panelBlock(body, 'bb-item-row');
+        const name = panelBlock(line, 'bb-item-name', itemTitle(item, i));
+        name.addEventListener('mouseenter', () => showOutlines([item], 'This item'));
+        name.addEventListener('mouseleave', hideOutlines);
+        const up = button(line, '↑', 'bb-btn-goto', act('Moved item', () => moveItem(comp.el, item, comp.type, -1)), () => showOutlines([item], 'Moves up'));
+        up.setAttribute('aria-label', 'Move item up'); up.disabled = i === 0;
+        const down = button(line, '↓', 'bb-btn-goto', act('Moved item', () => moveItem(comp.el, item, comp.type, 1)), () => showOutlines([item], 'Moves down'));
+        down.setAttribute('aria-label', 'Move item down'); down.disabled = i === items.length - 1;
+        button(line, 'Copy', 'bb-btn-goto', act('Duplicated item', () => duplicateItem(comp.el, item, comp.type)), () => showOutlines([item], 'Copy goes after this'))
+          .setAttribute('aria-label', 'Duplicate item');
+        const del = button(line, '✕', 'bb-btn-goto bb-btn-del', act('Deleted item', () => deleteItem(comp.el, item, comp.type)), () => showOutlines([item], 'Will be deleted', true));
+        del.setAttribute('aria-label', 'Delete item'); del.disabled = items.length < 2;
+      });
+      const grid = panelBlock(body, 'bb-grid');
+      button(grid, '+ Add item (choose where)', 'bb-btn-plus', () => startPlacement({ kind: 'item', label: `new ${comp.type} item`, comp }));
+      button(grid, '+ Add at end', 'bb-btn-goto', act('Added item', () => {
+        tinyWrite(() => insertItem(comp, itemsOf(comp).length), 'add item at end', { ungated: true });
+      }), () => showOutlines([items[items.length - 1]], 'New item goes after this'));
+    }
+
+    // Change type
+    const kind = componentKind(comp.el);
+    const changes = [];
+    if (kind && !comp.el.classList.contains('transcript') && ACCORDION_VARIANTS.some(v => v.kind === kind)) {
+      ACCORDION_VARIANTS.filter(v => v.kind !== kind).forEach(v => changes.push({ label: 'Swap to ' + v.label.toLowerCase(), els: () => componentParts(comp), run: () => swapAccordionVariant(comp.el, kind, v.kind) }));
+    }
+    const convertible = !!comp.detector.pairs;
+    if (convertible && solo) {
+      CONVERT_TARGETS.filter(t => t.kind !== comp.detector.family).forEach(t => changes.push({
+        label: 'Convert to ' + t.label.toLowerCase(), els: () => [row],
+        run: () => {
+          const pairs = comp.detector.pairs(comp.el);
+          if (!pairs.length) { toast('Nothing to convert', 'warn'); return; }
+          doConvert(comp.el, pairs, t.kind);
+        }
+      }));
+    }
+    if (changes.length) {
+      panelBlock(body, 'bb-add-cat', 'Change type');
+      const grid = panelBlock(body, 'bb-grid');
+      changes.forEach(c => button(grid, c.label, 'bb-btn-goto', act(c.label, c.run), () => showOutlines(c.els(), 'Will be rebuilt')));
+    }
+    if (convertible && !solo) panelBlock(body, 'bb-hint', 'Convert is only offered when the component is alone in its row, because converting replaces the whole row.');
+
+    if (row) {
+      panelBlock(body, 'bb-add-cat', solo ? 'Row' : 'Row (also holds other content)');
+      const grid = panelBlock(body, 'bb-grid');
+      const up = button(grid, '↑ Move row up', 'bb-btn-goto', act('Moved row', () => moveRow(row, -1)), () => showOutlines([row], 'This row moves up'));
+      up.disabled = !rowHasSibling(row, -1);
+      const down = button(grid, '↓ Move row down', 'bb-btn-goto', act('Moved row', () => moveRow(row, 1)), () => showOutlines([row], 'This row moves down'));
+      down.disabled = !rowHasSibling(row, 1);
+      const current = ALL_ROW_COLOUR_CLASSES.find(c => row.classList.contains(c)) || '';
+      const select = document.createElement('select');
+      select.className = 'bb-fr-input';
+      select.setAttribute('aria-label', 'Row colour');
+      ROW_COLOURS.forEach(c => select.add(new Option('Row colour: ' + c.label, c.cls, false, c.cls === current)));
+      hoverPreview(select, () => showOutlines([row], 'Colour applies to this row'));
+      select.addEventListener('change', act('Changed row colour', () => applyRowColour(row, select.value)));
+      body.appendChild(select);
+      button(body, '⭐ Save row as snippet', 'bb-btn-goto bb-btn-wide', () => saveRowAsSnippet(row), () => showOutlines([row], 'Saved as a snippet'));
+    }
+
+    panelBlock(body, 'bb-add-cat', 'Component');
+    button(body, 'Duplicate component', 'bb-btn-goto bb-btn-wide', act('Duplicated component', () => duplicateComponent(comp.el)), () => showOutlines([comp.el], 'Copy goes after this'));
+    button(body, solo ? 'Delete component and its row' : 'Delete component', 'bb-btn-goto bb-btn-wide bb-btn-del', act(`Deleted ${comp.type}`, () => {
+      tinyWrite(() => { if (solo) row.remove(); else componentParts(comp).forEach(p => p.remove()); }, 'delete component', { ungated: true });
+    }), () => showOutlines(solo ? [row] : componentParts(comp), 'Will be deleted', true));
+    panelBlock(body, 'bb-hint', 'Images, links, icons, cards and table cells have more options on Alt+right-click.');
+  }
+
+  // ── Right-click menu: placement entries and hover previews ──
+  function prependPlacementItems(menu, ctx) {
+    const comp = componentAt(ctx.tgt);
+    const make = (label, fn) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.addEventListener('click', () => { closeAnyMenu(); fn(); });
+      return b;
+    };
+    const point = { x: ctx.x, y: ctx.y };
+    const nodes = [make('+ Add component…', () => openAdd(point))];
+    if (comp) nodes.push(make('Edit component', () => openEdit(comp)));
+    const first = Array.from(menu.children).find(c => !c.classList.contains('bb-ctx-title'));
+    nodes.forEach(n => menu.insertBefore(n, first || null));
+  }
+
+  function attachMenuPreviews(menu, ctx) {
+    menu.addEventListener('mouseover', e => {
+      const btn = e.target.closest('button');
+      if (!btn || !menu.contains(btn) || btn.matches('.bb-level-toggle, .bb-fly-head, .bb-crumb, .bb-ctx-close')) { hideOutlines(); return; }
+      const level = btn.closest('.bb-ctx-level');
+      const base = level ? level.__bbEl : ctx.n;
+      const text = btn.textContent.trim();
+      const cell = !level && ctx.n.closest('td, th');
+      if (cell && /(row (above|below)|column (left|right))/i.test(text)) {
+        const table = screenRect(cell.closest('table')), c = screenRect(cell);
+        if (/row above/i.test(text)) showEdgeLine({ left: table.left, right: table.right, top: c.top }, 'top', 'New row here');
+        else if (/row below/i.test(text)) showEdgeLine({ left: table.left, right: table.right, bottom: c.bottom }, 'bottom', 'New row here');
+        else {
+          const edge = /left/i.test(text) ? 'left' : 'right';
+          showEdgeLine({ top: table.top, bottom: table.bottom, [edge]: c[edge] }, edge, 'New column here');
+        }
+        return;
+      }
+      if (cell && /delete row/i.test(text)) { showOutlines([cell.parentElement], 'Will be deleted', true); return; }
+      if (cell && /delete column/i.test(text)) {
+        showOutlines([...cell.closest('table').rows].map(r => r.cells[cell.cellIndex]), 'Will be deleted', true); return;
+      }
+      if (/line break/i.test(text)) { hideOutlines(); return; }
+      const danger = btn.classList.contains('bb-danger');
+      if (danger || /^(convert|swap|duplicate|move|wrap)/i.test(text)) {
+        // What the button acts on: its item, the row, the component, or the clicked element.
+        let target = btn.__bbTarget;
+        if (!target && /\brow\b/i.test(text)) target = componentRow(base);
+        if (!target && /card/i.test(text)) target = base.closest('.card');
+        if (!target && /component|convert|swap|accordion|tabs|carousel|timeline|flip/i.test(text)) target = componentAt(base)?.el;
+        target = target || base;
+        showOutlines([target], danger ? (/cut/i.test(text) ? 'Will be cut' : 'Will be removed') : 'Affected', danger);
+      } else hideOutlines();
+    });
+    menu.addEventListener('mouseleave', hideOutlines);
   }
 
   function refreshAuditList() {
@@ -2617,40 +3310,6 @@
     });
   }
 
-  function refreshHistoryList() {
-    const list = document.getElementById('bb-tk-hist-list');
-    if (!list) return;
-    list.innerHTML = '';
-    loadHistory();
-
-    if (!clipHistory.length) {
-      list.innerHTML = '<p class="bb-hint">Nothing copied yet from the Block Builder.</p>';
-      return;
-    }
-
-    clipHistory.forEach((item, i) => {
-      const row = document.createElement('div');
-      row.className = 'bb-comp-row';
-
-      const label = document.createElement('span');
-      label.className = 'bb-comp-label';
-      label.textContent = item.label || `Component ${i + 1}`;
-
-      const btn = document.createElement('button');
-      btn.className = 'bb-btn bb-btn-plus';
-      btn.textContent = '⎘ re-copy';
-      btn.title = 'Copy to clipboard again';
-      btn.addEventListener('click', () => {
-        copyToClipboard(item.html);
-        toast(`✓ Re-copied: ${item.label}`, 'success');
-      });
-
-      row.appendChild(label);
-      row.appendChild(btn);
-      list.appendChild(row);
-    });
-  }
-
   function updateBadges(errors, warnings) {
     const badges = document.getElementById('bb-tk-badges');
     if (!badges) return;
@@ -2678,7 +3337,7 @@
       updateBadges(errors, warnings);
       updateWordCount();
       // Refresh audit list if that tab is active
-      if (document.querySelector('.bb-tab[data-tab="audit"]')?.classList.contains('active')) {
+      if (activeTab() === 'audit') {
         refreshAuditList();
       }
     }, AUDIT_DEBOUNCE_MS);
@@ -2702,56 +3361,80 @@
   }
 
   // ─── SNAPSHOTS ──────────────────────────────────────────────────────────────
-  // Two auto slots (last 2 opens) + two manual slots, stored via GM as a JSON
-  // array of { kind:'auto'|'manual', html, ts }. Each kind rolls independently so
-  // a burst of manual snapshots can't evict the cross-session auto safety net.
+  // Stored via GM as a JSON array of { kind, page, html, ts }. Each page keeps its
+  // own slots: 'auto' (page opens), 'manual', and 'change' (taken before a rule
+  // run or restore). Only the newest SNAP_PAGES pages are kept.
+  // Entries saved before 10.3.3 have no page, so they are never listed.
   const SNAP_KEY = 'bb-snapshots';
-  const SNAP_MAX = { auto: 2, manual: 2 };
+  const SNAP_MAX = { auto: 3, manual: 5, change: 5 };
+  const SNAP_PAGES = 15;
+  const SNAP_LABEL = { auto: '🕒 Page opened', manual: '📸 Saved by you', change: '🛟 Before a change' };
+
+  function currentPageKey() {
+    const path = location.pathname;
+    const ou = path.match(/\/(?:lessons|content)\/(\d+)\//);
+    const topic = path.match(/\/loadActivity\/[a-z]+\/(\d+)/i);
+    const unit = path.match(/\/loadUnit\/(\d+)/i);
+    if (ou && topic) return `${ou[1]}:t${topic[1]}`;
+    if (ou && unit) return `${ou[1]}:u${unit[1]}`;
+    return 'path:' + path;
+  }
 
   function loadSnapshots() {
     try { return JSON.parse(GM_getValue(SNAP_KEY, '[]')) || []; }
     catch { return []; }
   }
   function saveSnapshots(list) {
-    try { GM_setValue(SNAP_KEY, JSON.stringify(list)); } catch (err) { dbg('snap save failed', err); }
+    try { GM_setValue(SNAP_KEY, JSON.stringify(list)); return true; }
+    catch (err) { dbg('snap save failed', err); return false; }
+  }
+  function pruneSnapshots(list) {
+    const counts = {};
+    const pages = [];
+    const keep = [];
+    for (let i = list.length - 1; i >= 0; i--) { // newest first
+      const s = list[i];
+      if (!s.page) { keep.push(s); continue; } // legacy entry: leave untouched
+      if (!pages.includes(s.page)) pages.push(s.page);
+      if (pages.indexOf(s.page) >= SNAP_PAGES) continue;
+      const k = s.page + '|' + s.kind;
+      counts[k] = (counts[k] || 0) + 1;
+      if (counts[k] <= (SNAP_MAX[s.kind] || 1)) keep.push(s);
+    }
+    return keep.reverse();
   }
   function takeSnapshot(kind) {
     const ed = getTinyEditor();
-    if (!ed) { if (kind === 'manual') toast('Editor not found', 'error'); return; }
+    if (!ed) { if (kind === 'manual') toast('Editor not found', 'error'); return false; }
     let html;
     try { html = ed.getContent(); } catch { html = ed.getBody().innerHTML; }
-    if (!html) return;
+    if (!html) return false;
+    const page = currentPageKey();
     const list = loadSnapshots();
-    // de-dupe: skip if identical to the most recent snapshot of any kind
-    if (list.length && list[list.length - 1].html === html) {
+    // de-dupe: skip if identical to this page's most recent snapshot
+    const last = list.filter(s => s.page === page).pop();
+    if (last && last.html === html) {
       if (kind === 'manual') toast('No changes since the last snapshot', 'warn');
-      return;
+      return true;
     }
-    list.push({ kind, html, ts: Date.now() });
-    // enforce per-kind caps (keep newest)
-    ['auto', 'manual'].forEach(k => {
-      const ofKind = list.filter(s => s.kind === k);
-      const excess = ofKind.length - SNAP_MAX[k];
-      for (let i = 0; i < excess; i++) {
-        const idx = list.findIndex(s => s.kind === k);
-        if (idx >= 0) list.splice(idx, 1);
-      }
-    });
-    saveSnapshots(list);
-    if (kind === 'manual') toast('📸 Snapshot saved', 'success');
-    dbg('snapshot taken:', kind, 'total now', list.length);
+    list.push({ kind, page, html, ts: Date.now() });
+    const ok = saveSnapshots(pruneSnapshots(list));
+    if (kind === 'manual') toast(ok ? '📸 Snapshot saved' : 'Snapshot could not be saved', ok ? 'success' : 'error');
+    dbg('snapshot taken:', kind, page);
+    return ok;
   }
 
   function showSnapshots() {
-    const list = loadSnapshots().slice().reverse(); // newest first
-    if (!list.length) { toast('No snapshots yet', 'warn'); return; }
-    let html = '<div style="font-size:13px;">Click Restore to replace all editor content with that snapshot.</div>';
+    const page = currentPageKey();
+    const list = loadSnapshots().filter(s => s.page === page).reverse(); // newest first
+    if (!list.length) { toast('No snapshots for this page yet', 'warn'); return; }
+    let html = '<div style="font-size:13px;">Snapshots for this page only. Preview one to compare it with the page now.</div>';
     list.forEach((s, i) => {
       const when = new Date(s.ts).toLocaleString();
       const sizeKb = Math.round(s.html.length / 1024);
       html += `<div class="bb-snap-row">
-        <div><b>${s.kind === 'auto' ? '🕒 Auto' : '📸 Manual'}</b> · ${escapeHtml(when)} · ~${sizeKb} KB</div>
-        <button class="bb-btn bb-btn-goto bb-snap-restore" data-i="${i}">Restore</button>
+        <div><b>${SNAP_LABEL[s.kind] || 'Snapshot'}</b> · ${escapeHtml(when)} · ~${sizeKb} KB</div>
+        <button class="bb-btn bb-btn-goto bb-snap-restore" data-i="${i}">Preview</button>
       </div>`;
     });
     showModal('Snapshots', html);
@@ -2759,28 +3442,176 @@
     if (!modal) return;
     modal.querySelectorAll('.bb-snap-restore').forEach(btn => {
       btn.addEventListener('click', () => {
-        const i = parseInt(btn.getAttribute('data-i'), 10);
-        const snap = list[i];
-        if (!snap) return;
-        if (!window.confirm('Replace ALL current editor content with this snapshot? This cannot be undone except via another snapshot.')) return;
+        const snap = list[parseInt(btn.getAttribute('data-i'), 10)];
         const ed = getTinyEditor();
-        if (!ed) { toast('Editor not found', 'error'); return; }
-        // take a safety snapshot of the current state before overwriting
-        takeSnapshot('manual');
-        try {
-          ed.setContent(snap.html);
-          ed.setDirty(true);
-          ed.dispatch('input');
-          toast('✓ Snapshot restored', 'success');
-          scheduleAudit();
-          refreshComponentList();
-        } catch (err) {
-          dbg('restore failed', err);
-          toast('Could not restore snapshot', 'error');
-        }
-        modal.remove();
+        if (!snap || !ed) { toast('Editor not found', 'error'); return; }
+        const parse = h => new DOMParser().parseFromString(h, 'text/html').body;
+        showChangePreview({
+          title: 'Preview: restore snapshot',
+          before: parse(ed.getContent()), after: parse(snap.html),
+          notes: ['Restoring replaces all editor content with the "After" version. A snapshot of the page as it is now is saved first.'],
+          confirmLabel: 'Restore this snapshot',
+          onConfirm: () => {
+            if (snap.page !== currentPageKey()) { toast('This snapshot belongs to another page', 'error'); return; }
+            const live = getTinyEditor();
+            if (!live) { toast('Editor not found', 'error'); return; }
+            // take a safety snapshot of the current state before overwriting
+            if (!takeSnapshot('change')) { toast('Could not save a safety snapshot, nothing restored', 'error'); return; }
+            try {
+              live.setContent(snap.html);
+              live.setDirty(true);
+              live.dispatch('input');
+              toast('✓ Snapshot restored', 'success');
+              scheduleAudit();
+              refreshComponentList();
+            } catch (err) {
+              dbg('restore failed', err);
+              toast('Could not restore snapshot', 'error');
+            }
+            modal.remove();
+          }
+        });
       });
     });
+  }
+
+  // ─── CHANGE PREVIEW ─────────────────────────────────────────────────────────
+  // Shows the blocks that differ between two <body> elements, before and after.
+  // Nothing is written unless the confirm button is pressed.
+  const PREVIEW_MAX = 20;
+
+  // Exact copy of the page body inside an inert document.
+  function copyBody(body) {
+    const doc = body.ownerDocument.implementation.createHTMLDocument('');
+    for (const a of Array.from(body.ownerDocument.documentElement.attributes)) doc.documentElement.setAttribute(a.name, a.value);
+    const copy = doc.importNode(body, true);
+    doc.documentElement.replaceChild(copy, doc.body);
+    return copy;
+  }
+
+  function previewNodes(el) {
+    return Array.from(el.childNodes).filter(n =>
+      n.nodeType === 1 ? !n.hasAttribute('data-mce-bogus') : (n.nodeType === 3 && n.nodeValue.trim() !== ''));
+  }
+  const previewKey = n => n.nodeType === 1 ? n.outerHTML : n.nodeValue;
+
+  // Longest-common-subsequence diff. Returns runs of { same } or { del, add }.
+  function diffRuns(a, b, key) {
+    const A = a.map(key), B = b.map(key);
+    let start = 0;
+    while (start < A.length && start < B.length && A[start] === B[start]) start++;
+    let endA = A.length, endB = B.length;
+    while (endA > start && endB > start && A[endA - 1] === B[endB - 1]) { endA--; endB--; }
+    const n = endA - start, m = endB - start;
+    const runs = [];
+    let run = null;
+    const push = (side, item) => { if (!run) { run = { del: [], add: [] }; runs.push(run); } run[side].push(item); };
+    if (n * m > 4e6) { // too large to compare item by item
+      a.slice(start, endA).forEach(x => push('del', x));
+      b.slice(start, endB).forEach(x => push('add', x));
+      return runs;
+    }
+    const L = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        L[i][j] = A[start + i] === B[start + j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && A[start + i] === B[start + j]) { run = null; i++; j++; }
+      else if (i < n && (j >= m || L[i + 1][j] >= L[i][j + 1])) push('del', a[start + i++]);
+      else push('add', b[start + j++]);
+    }
+    return runs;
+  }
+
+  // Changed blocks. Descends into unchanged wrappers so a change is shown at row level.
+  function changedBlocks(before, after) {
+    const out = [];
+    const attrs = el => Array.from(el.attributes).map(a => a.name + '=' + a.value).sort().join('|');
+    diffRuns(previewNodes(before), previewNodes(after), previewKey).forEach(run => {
+      const alike = (x, y) => !!y && x.nodeName === y.nodeName && x.className === y.className;
+      const paired = run.del.length === run.add.length ||
+        run.del.slice(0, run.add.length).every((x, k) => alike(x, run.add[k]));
+      if (paired) {
+        if (run.add.length > run.del.length) out.push({ del: [], add: run.add.slice(run.del.length) });
+        run.del.forEach((x, k) => {
+          const y = run.add[k];
+          if (!y) { out.push({ del: [x], add: [] }); return; }
+          const wrapper = x.nodeType === 1 && y.nodeType === 1 && x.tagName === y.tagName &&
+            !x.classList.contains('row') && attrs(x) === attrs(y) &&
+            previewNodes(x).length > 1 && previewNodes(x).every(c => c.nodeType === 1 && c.tagName === 'DIV');
+          if (wrapper) out.push(...changedBlocks(x, y));
+          else out.push({ del: [x], add: [y] });
+        });
+      } else out.push(run);
+    });
+    return out;
+  }
+
+  function codeLines(nodes) {
+    return nodes.map(previewKey).join('\n').replace(/>\s*</g, '>\n<').split('\n').filter(l => l.trim());
+  }
+
+  function codeDiffHtml(del, add) {
+    return diffRuns(codeLines(del), codeLines(add), l => l).map(r =>
+      r.del.map(l => `<div class="bb-pv-del">Removed: ${escapeHtml(l)}</div>`).join('') +
+      r.add.map(l => `<div class="bb-pv-add">Added: ${escapeHtml(l)}</div>`).join('')).join('<hr>');
+  }
+
+  function previewFrameDoc(nodes) {
+    const styles = tinyDoc ? Array.from(tinyDoc.querySelectorAll('link[rel="stylesheet"], style')).map(n => n.outerHTML).join('') : '';
+    const base = tinyDoc ? `<base href="${escapeHtml(tinyDoc.baseURI)}">` : '';
+    const inner = nodes.map(n => n.nodeType === 1 ? n.outerHTML : escapeHtml(n.nodeValue)).join('');
+    // Hidden panels are forced open so changes inside them can be seen.
+    return `<!doctype html><html><head><meta charset="utf-8">${base}${styles}<style>body{margin:8px!important}.collapse,.tab-pane,.carousel-item{display:block!important;opacity:1!important;visibility:visible!important}</style></head><body>${inner || '<p><em>Nothing here</em></p>'}</body></html>`;
+  }
+
+  function showChangePreview({ title, before, after, notes, confirmLabel, onConfirm }) {
+    const old = document.getElementById('bb-preview');
+    if (old) old.remove();
+    syncTinyRefs();
+    const ed = getTinyEditor();
+    const page = currentPageKey();
+    const openedWith = ed ? ed.getContent() : '';
+    const blocks = changedBlocks(before, after);
+    const shown = blocks.slice(0, PREVIEW_MAX);
+
+    const overlay = document.createElement('div');
+    overlay.id = 'bb-preview';
+    overlay.innerHTML = `
+      <div class="bb-pv-card" role="dialog" aria-modal="true" aria-label="${escapeHtml(title)}">
+        <div class="bb-pv-head">${escapeHtml(title)}</div>
+        <div class="bb-pv-body">
+          ${(notes || []).map(n => `<div class="bb-pv-note">${escapeHtml(n)}</div>`).join('')}
+          <p><b>${blocks.length ? `${blocks.length} block(s) will change.` : 'No change to the page content.'}</b>${blocks.length > shown.length ? ` Showing the first ${shown.length}.` : ''}</p>
+          ${shown.map((b, i) => `
+            <div class="bb-pv-block">
+              <div class="bb-pv-title">Change ${i + 1}</div>
+              <div class="bb-pv-cols">
+                <div><div class="bb-pv-label">Before</div><iframe sandbox="allow-same-origin" title="Change ${i + 1} before" data-i="${i}" data-side="del"></iframe></div>
+                <div><div class="bb-pv-label">After</div><iframe sandbox="allow-same-origin" title="Change ${i + 1} after" data-i="${i}" data-side="add"></iframe></div>
+              </div>
+              <details><summary>Show code changes</summary><div class="bb-pv-code">${codeDiffHtml(b.del, b.add)}</div></details>
+            </div>`).join('')}
+        </div>
+        <div class="bb-pv-actions"><button class="bb-btn bb-btn-img bb-pv-ok">${escapeHtml(confirmLabel)}</button> <button class="bb-btn bb-btn-goto bb-pv-cancel">Cancel</button></div>
+      </div>`;
+    overlay.querySelectorAll('iframe').forEach(f => {
+      f.srcdoc = previewFrameDoc(shown[+f.getAttribute('data-i')][f.getAttribute('data-side')]);
+    });
+    overlay.querySelector('.bb-pv-cancel').addEventListener('click', () => overlay.remove());
+    overlay.querySelector('.bb-pv-ok').addEventListener('click', () => {
+      overlay.remove();
+      const live = getTinyEditor();
+      if (!live || page !== currentPageKey() || live.getContent() !== openedWith) {
+        toast('The page changed after this preview. Nothing applied, preview again', 'warn');
+        return;
+      }
+      onConfirm();
+    });
+    document.body.appendChild(overlay);
   }
 
   // ─── COMPONENT SNIPPETS ─────────────────────────────────────────────────────
@@ -2812,25 +3643,9 @@
     if (existing >= 0) list[existing] = entry; else list.unshift(entry);
     saveSnippets(list);
     toast(`✓ Snippet "${nm}" saved`, 'success');
-    if (document.querySelector('.bb-tab[data-tab="history"]')?.classList.contains('active')) refreshSnippetList();
+    if (activeTab() === 'add') refreshSnippetList();
   }
 
-  // Insert a snippet at the caret (as a sibling row in .container).
-  function insertSnippet(html) {
-    const didWrite = tinyWrite((ed) => {
-      const tmp = tinyDoc.createElement('div');
-      tmp.innerHTML = html.trim();
-      const node = tmp.firstElementChild;
-      if (!node) return;
-      const container = ed.getBody().querySelector('.container') || ed.getBody();
-      let ref = ed.selection.getNode();
-      while (ref && ref.parentElement && ref.parentElement !== container) ref = ref.parentElement;
-      if (ref && ref.parentElement === container) container.insertBefore(node, ref.nextSibling);
-      else container.appendChild(node);
-    }, 'insert snippet', { ungated: true });
-    if (didWrite) { toast('✓ Snippet inserted', 'success'); scheduleAudit(); refreshComponentList(); }
-    else { copyToClipboard(html); toast('✓ Snippet copied — editor API unavailable, paste manually', 'warn'); }
-  }
 
   function deleteSnippet(name) {
     const list = loadSnippets().filter(s => s.name !== name);
@@ -2838,13 +3653,13 @@
     refreshSnippetList();
   }
 
-  // Render the snippet library (lives in the History tab).
+  // Render the snippet library (lives on the Add tab).
   function refreshSnippetList() {
     const wrap = document.getElementById('bb-tk-snip-list');
     if (!wrap) return;
     const list = loadSnippets();
     if (!list.length) {
-      wrap.innerHTML = '<p class="bb-hint">No saved snippets yet. Alt+right-click a row → “Save as snippet”.</p>';
+      wrap.innerHTML = '<p class="bb-hint">No saved snippets yet. Alt+right-click a row, then Save row as snippet.</p>';
       return;
     }
     wrap.innerHTML = '';
@@ -2859,8 +3674,8 @@
       actions.className = 'bb-comp-actions';
       const ins = document.createElement('button');
       ins.className = 'bb-btn bb-btn-plus';
-      ins.textContent = '+ Insert';
-      ins.addEventListener('click', () => insertSnippet(s.html));
+      ins.textContent = 'Place';
+      ins.addEventListener('click', () => placementFromHtml(s.name, s.html));
       const del = document.createElement('button');
       del.className = 'bb-btn bb-btn-goto';
       del.textContent = '🗑';
@@ -2883,11 +3698,6 @@
   // (Old standalone two-column templates removed — the paragraph→columns menu
   // now uses the ground-truth TPL.col* templates which match the live output.)
 
-  // Wrap any block in the standard Bootstrap row. Delegates to TPL.wrapRow so
-  // there's a single source of truth for the row chrome.
-  function wrapInRow(innerHTML) {
-    return TPL.wrapRow(innerHTML);
-  }
 
   // ─── REPLACE-WHOLE-COMPONENT ────────────────────────────────────────────────
   // Approach: clone the WHOLE enclosing row (so the "Open All" button, col-12,
@@ -2896,11 +3706,6 @@
   // guarantees the new item's structure exactly matches the others — no
   // hand-written template that can drift out of sync. Fresh IDs prevent
   // collisions. Output is wrapped/prefixed so TinyMCE pastes the full row intact.
-
-  function findEnclosingRow(el) {
-    // Walk up to the outer .row.wysiwyg-mode that wraps the component, if any.
-    return el.closest('.row.wysiwyg-mode') || el.closest('.row') || null;
-  }
 
   // Replace every id in a subtree with a fresh suffixed id, fixing the matching
   // aria/data references so the accordion/tab wiring stays internally consistent.
@@ -2937,205 +3742,172 @@
     item.querySelectorAll('.timeline-content > div[contenteditable="true"]').forEach(d => { if (!d.querySelector('.timeline-date')) d.innerHTML = '<p>Description.</p>'; });
   }
 
-  // Append exactly one new item to a component element (live OR cloned) by
-  // cloning its last existing item and blanking it. Returns true on success.
-  // Works the same whether `compEl` is in the live editor or a detached clone,
-  // which lets both the direct-write and clipboard paths share identical logic.
-  function appendOneItem(compEl, type, itemSel) {
-    const token = Date.now().toString(36).slice(-4) + Math.floor(Math.random() * 99);
+  function appendCarouselSlide(compEl, itemSel, token) {
+    // The carousel id lives on the .carousel element. compEl may be that
+    // element or contain it.
+    const carousel = compEl.classList.contains('carousel') ? compEl : compEl.querySelector('.carousel');
+    const carId = (carousel && carousel.id) || (compEl.id || '');
+    const inner = compEl.querySelector('.carousel-inner');
+    const slides = inner ? inner.querySelectorAll('.carousel-item') : compEl.querySelectorAll('.carousel-item');
+    if (!slides.length || !inner) return false;
 
-    // Flip cards: the repeatable unit is the col-* WRAPPER that contains the
-    // flip-card-container — not the container itself. Clone the whole wrapper,
-    // append it, then rebalance every card's column class for the new count.
-    if (type === 'Flipcards') {
-      const containers = compEl.querySelectorAll('.flip-card-container');
-      if (!containers.length) return false;
-      const lastCol = containers[containers.length - 1].closest('[class*="col-"]');
-      if (!lastCol) return false;
-      const newCol = lastCol.cloneNode(true);
-      reidSubtree(newCol, token);
-      // fresh flip-card-title id + clear text
-      const frontH = newCol.querySelector('.flip-card-front-content :is(h1,h2,h3,h4,h5,h6)');
-      if (frontH) { frontH.id = 'flip-card-title-' + token; frontH.textContent = 'Front Title'; }
-      const backH = newCol.querySelector('.flip-card-header-primary :is(h1,h2,h3,h4,h5,h6)');
-      if (backH) backH.textContent = 'Back Title';
-      const backBody = newCol.querySelector('.flip-card-back-body [contenteditable="true"]');
-      if (backBody) backBody.innerHTML = '<p>Content</p>';
-      const flip = newCol.querySelector('.flip-card');
-      if (flip) flip.setAttribute('aria-labelledby', 'flip-card-title-' + token);
-      lastCol.parentNode.appendChild(newCol);
-      rebalanceFlipCards(compEl);
-      return true;
+    const newIndex = slides.length;            // 0-based index of the new slide
+    const newTotal = slides.length + 1;        // total after adding
+    const newSlideId = carId ? `${carId}-item-${newIndex}` : `carousel-item-${token}`;
+
+    // --- clone the last slide ---
+    const clone = slides[slides.length - 1].cloneNode(true);
+    clone.classList.remove('active');
+    clone.id = newSlideId;
+    clone.setAttribute('aria-label', `${newTotal} of ${newTotal}`);
+    // freshen any inner ids (reveal buttons etc.) but keep the slide id we set
+    const slideIdBackup = clone.id;
+    reidSubtree(clone, token);
+    clone.id = slideIdBackup;
+    inner.appendChild(clone);
+
+    // --- update every slide's "N of M" aria-label to the new total ---
+    inner.querySelectorAll('.carousel-item').forEach((s, i) => {
+      s.setAttribute('aria-label', `${i + 1} of ${newTotal}`);
+    });
+
+    // --- add a matching indicator button ---
+    const indicators = compEl.querySelector('.carousel-indicators');
+    if (indicators) {
+      const btns = indicators.querySelectorAll('button');
+      const lastBtn = btns[btns.length - 1];
+      const newBtn = lastBtn
+        ? lastBtn.cloneNode(true)
+        : tinyDoc.createElement('button');
+      newBtn.setAttribute('type', 'button');
+      if (carId) newBtn.setAttribute('data-bs-target', '#' + carId);
+      newBtn.setAttribute('data-bs-slide-to', String(newIndex));
+      newBtn.setAttribute('role', 'tab');
+      newBtn.setAttribute('aria-controls', newSlideId);
+      newBtn.setAttribute('aria-label', `Slide ${newTotal}`);
+      newBtn.classList.remove('active');
+      newBtn.removeAttribute('aria-current');
+      newBtn.setAttribute('aria-selected', 'false');
+      // strip any trailing <br> bogus node the clone might carry
+      indicators.appendChild(newBtn);
     }
+    return true;
+  }
 
-    if (type === 'Accordion' || type === 'Numbered Accordion' || type === 'Icon Accordion' ||
-        type === 'Icon List' || type === 'Timeline') {
-      const items = compEl.querySelectorAll(itemSel);
-      if (!items.length) return false;
-      const newItem = items[items.length - 1].cloneNode(true);
-      reidSubtree(newItem, token);
-      // Keep the cloned item's collapse/show state exactly as the source item
-      // has it. Your block builder uses "collapse show" in WYSIWYG mode so every
-      // item is visible while editing — cloning verbatim preserves that. (Don't
-      // strip 'show' or the new item would be invisible in the editor.)
-      blankEditableText(newItem);
-      items[items.length - 1].parentNode.appendChild(newItem);
-      return true;
+  // Tabs: clone the last nav item and its pane.
+  function appendTab(compEl, itemSel, token) {
+    const navLinks = compEl.querySelectorAll('.nav-link');
+    if (!navLinks.length) return false;
+    const lastLink = navLinks[navLinks.length - 1];
+    const lastLi = lastLink.closest('.nav-item') || lastLink;
+
+    // Locate the .tab-content (sibling for horizontal, descendant for
+    // vertical) via the shared helper so all tab ops agree.
+    const tabContent = findTabContent(compEl);
+
+    const oldTarget = lastLink.getAttribute('data-bs-target'); // "#...-content-N"
+    const oldPaneId = oldTarget ? oldTarget.slice(1) : null;
+    const oldTabId  = lastLink.id;                              // "...-tab-N"
+    const newPaneId = (oldPaneId || 'pane') + '-' + token;
+    const newTabId  = (oldTabId  || 'tab')  + '-' + token;
+
+    // --- Clone the nav <li> ---
+    const navClone = lastLi.cloneNode(true);
+    const navCloneLink = navClone.matches('.nav-link') ? navClone : navClone.querySelector('.nav-link');
+    if (navCloneLink) {
+      navCloneLink.id = newTabId;
+      navCloneLink.setAttribute('data-bs-target', '#' + newPaneId);
+      navCloneLink.setAttribute('aria-controls', newPaneId);
+      navCloneLink.setAttribute('aria-selected', 'false');
+      navCloneLink.classList.remove('active');
+      // The editable LABEL span is the one WITHOUT the deletion-guard class.
+      const labelSpan = [...navCloneLink.querySelectorAll('span[contenteditable="true"]')]
+        .find(s => !s.classList.contains('deletion-guard'));
+      if (labelSpan) labelSpan.textContent = 'New tab';
     }
-    if (type === 'Horizontal Tabs' || type === 'Vertical Tabs') {
-      const navLinks = compEl.querySelectorAll('.nav-link');
-      if (!navLinks.length) return false;
-      const lastLink = navLinks[navLinks.length - 1];
-      const lastLi = lastLink.closest('.nav-item') || lastLink;
+    lastLi.parentNode.appendChild(navClone);
 
-      // Locate the .tab-content (sibling for horizontal, descendant for
-      // vertical) via the shared helper so all tab ops agree.
-      const tabContent = findTabContent(compEl);
-
-      const oldTarget = lastLink.getAttribute('data-bs-target'); // "#...-content-N"
-      const oldPaneId = oldTarget ? oldTarget.slice(1) : null;
-      const oldTabId  = lastLink.id;                              // "...-tab-N"
-      const newPaneId = (oldPaneId || 'pane') + '-' + token;
-      const newTabId  = (oldTabId  || 'tab')  + '-' + token;
-
-      // --- Clone the nav <li> ---
-      const navClone = lastLi.cloneNode(true);
-      const navCloneLink = navClone.matches('.nav-link') ? navClone : navClone.querySelector('.nav-link');
-      if (navCloneLink) {
-        navCloneLink.id = newTabId;
-        navCloneLink.setAttribute('data-bs-target', '#' + newPaneId);
-        navCloneLink.setAttribute('aria-controls', newPaneId);
-        navCloneLink.setAttribute('aria-selected', 'false');
-        navCloneLink.classList.remove('active');
-        // The editable LABEL span is the one WITHOUT the deletion-guard class.
-        const labelSpan = [...navCloneLink.querySelectorAll('span[contenteditable="true"]')]
-          .find(s => !s.classList.contains('deletion-guard'));
-        if (labelSpan) labelSpan.textContent = 'New tab';
-      }
-      lastLi.parentNode.appendChild(navClone);
-
-      // --- Clone the matching pane ---
-      if (oldPaneId && tabContent) {
-        const pane = tabContent.querySelector('#' + cssEsc(oldPaneId))
-                  || [...tabContent.children].find(c => c.id === oldPaneId);
-        if (pane) {
-          const paneClone = pane.cloneNode(true);
-          paneClone.id = newPaneId;
-          paneClone.classList.remove('active', 'show');
-          paneClone.setAttribute('aria-labelledby', newTabId);
-          const body = paneClone.querySelector('[contenteditable="true"]');
-          if (body) body.innerHTML = '<h3>New tab</h3><p>New content</p>';
-          tabContent.appendChild(paneClone);
-        } else {
-          dbg('tab pane not found for id', oldPaneId, '- nav added without pane');
-        }
+    // --- Clone the matching pane ---
+    if (oldPaneId && tabContent) {
+      const pane = tabContent.querySelector('#' + cssEsc(oldPaneId))
+                || [...tabContent.children].find(c => c.id === oldPaneId);
+      if (pane) {
+        const paneClone = pane.cloneNode(true);
+        paneClone.id = newPaneId;
+        paneClone.classList.remove('active', 'show');
+        paneClone.setAttribute('aria-labelledby', newTabId);
+        const body = paneClone.querySelector('[contenteditable="true"]');
+        if (body) body.innerHTML = '<h3>New tab</h3><p>New content</p>';
+        tabContent.appendChild(paneClone);
       } else {
-        dbg('tab-content not located; pane not created. tabContent=', !!tabContent, 'oldPaneId=', oldPaneId);
+        dbg('tab pane not found for id', oldPaneId, '- nav added without pane');
       }
-      return true;
+    } else {
+      dbg('tab-content not located; pane not created. tabContent=', !!tabContent, 'oldPaneId=', oldPaneId);
     }
-    if (type === 'Text Carousel' || type === 'Image Carousel') {
-      // The carousel id lives on the .carousel element. compEl may be that
-      // element or contain it.
-      const carousel = compEl.classList.contains('carousel') ? compEl : compEl.querySelector('.carousel');
-      const carId = (carousel && carousel.id) || (compEl.id || '');
-      const inner = compEl.querySelector('.carousel-inner');
-      const slides = inner ? inner.querySelectorAll('.carousel-item') : compEl.querySelectorAll('.carousel-item');
-      if (!slides.length || !inner) return false;
+    return true;
+  }
 
-      const newIndex = slides.length;            // 0-based index of the new slide
-      const newTotal = slides.length + 1;        // total after adding
-      const newSlideId = carId ? `${carId}-item-${newIndex}` : `carousel-item-${token}`;
+  // A click on a nav item, or on a pane (mapped back to its nav item).
+  function clickedTab(compEl, tgt) {
+    const li = tgt.closest('.nav-item');
+    if (li) return li;
+    const pane = tgt.closest('.tab-pane');
+    if (!pane || !pane.id) return null;
+    const find = root => root && root.querySelector(`.nav-link[data-bs-target="#${cssEsc(pane.id)}"]`);
+    const link = find(compEl) || find(compEl.parentElement);
+    return link ? (link.closest('.nav-item') || link) : null;
+  }
 
-      // --- clone the last slide ---
-      const clone = slides[slides.length - 1].cloneNode(true);
-      clone.classList.remove('active');
-      clone.id = newSlideId;
-      clone.setAttribute('aria-label', `${newTotal} of ${newTotal}`);
-      // freshen any inner ids (reveal buttons etc.) but keep the slide id we set
-      const slideIdBackup = clone.id;
-      reidSubtree(clone, token);
-      clone.id = slideIdBackup;
-      inner.appendChild(clone);
-
-      // --- update every slide's "N of M" aria-label to the new total ---
-      inner.querySelectorAll('.carousel-item').forEach((s, i) => {
-        s.setAttribute('aria-label', `${i + 1} of ${newTotal}`);
-      });
-
-      // --- add a matching indicator button ---
-      const indicators = compEl.querySelector('.carousel-indicators');
-      if (indicators) {
-        const btns = indicators.querySelectorAll('button');
-        const lastBtn = btns[btns.length - 1];
-        const newBtn = lastBtn
-          ? lastBtn.cloneNode(true)
-          : tinyDoc.createElement('button');
-        newBtn.setAttribute('type', 'button');
-        if (carId) newBtn.setAttribute('data-bs-target', '#' + carId);
-        newBtn.setAttribute('data-bs-slide-to', String(newIndex));
-        newBtn.setAttribute('role', 'tab');
-        newBtn.setAttribute('aria-controls', newSlideId);
-        newBtn.setAttribute('aria-label', `Slide ${newTotal}`);
-        newBtn.classList.remove('active');
-        newBtn.removeAttribute('aria-current');
-        newBtn.setAttribute('aria-selected', 'false');
-        // strip any trailing <br> bogus node the clone might carry
-        indicators.appendChild(newBtn);
+  function duplicateTab(compEl, item, token) {
+    // reuse appendOneItem's pairing logic by cloning this specific item
+    const clone = item.cloneNode(true);
+    const link = clone.querySelector('.nav-link') || clone;
+    const origLink = item.querySelector('.nav-link') || item;
+    const oldTarget = origLink.getAttribute('data-bs-target');
+    const oldPaneId = oldTarget ? oldTarget.slice(1) : null;
+    const newPaneId = (oldPaneId || 'pane') + '-' + token;
+    const newTabId = (origLink.id || 'tab') + '-' + token;
+    link.id = newTabId;
+    link.setAttribute('data-bs-target', '#' + newPaneId);
+    link.setAttribute('aria-controls', newPaneId);
+    link.setAttribute('aria-selected', 'false');
+    link.classList.remove('active');
+    item.parentNode.insertBefore(clone, item.nextSibling);
+    // clone the pane
+    const tabContent = findTabContent(compEl);
+    if (oldPaneId && tabContent) {
+      const pane = tabContent.querySelector('#' + cssEsc(oldPaneId));
+      if (pane) {
+        const pc = pane.cloneNode(true);
+        pc.id = newPaneId; pc.classList.remove('active', 'show');
+        pc.setAttribute('aria-labelledby', newTabId);
+        pane.parentNode.insertBefore(pc, pane.nextSibling);
       }
-      return true;
     }
-    if (type === 'Reveal Table') {
-      const tbody = compEl.querySelector('tbody');
-      const rows = tbody ? tbody.querySelectorAll('tr') : [];
-      if (!rows.length) return false;
-      const clone = rows[rows.length - 1].cloneNode(true);
-      reidSubtree(clone, token);
-      tbody.appendChild(clone);
-      return true;
+  }
+
+  // Remove a tab and its pane; keep one tab active.
+  function removeTab(compEl, item) {
+    const link = item.querySelector('.nav-link') || item;
+    const target = link.getAttribute('data-bs-target');
+    const tabContent = findTabContent(compEl);
+    if (target && tabContent) { const p = tabContent.querySelector(target); if (p) p.remove(); }
+    const wasActive = link.classList.contains('active');
+    item.remove();
+    // if we removed the active tab, activate the first remaining
+    if (wasActive) {
+      const firstLink = compEl.querySelector('.nav-link');
+      const firstPane = tabContent && tabContent.querySelector('.tab-pane');
+      if (firstLink) { firstLink.classList.add('active'); firstLink.setAttribute('aria-selected', 'true'); }
+      if (firstPane) firstPane.classList.add('active', 'show');
     }
-    return false;
   }
 
-  // Direct-write: append one item straight into the LIVE component. No paste,
-  // no chrome-stripping, no delete-old-row step. Ungated — always tries the API
-  // first (it's safe and strictly better than the clipboard path here).
-  function addItemDirect(component) {
-    return tinyWrite(() => {
-      const ok = appendOneItem(component.el, component.type, component.detector.itemSel);
-      if (!ok) throw new Error('could not append item');
-    }, 'addItemDirect ' + component.type, { ungated: true });
-  }
-
-  function buildReplacementRow(component) {
-    // Clone the whole row if the component sits in one; else clone the component.
-    const row = findEnclosingRow(component.el);
-    const cloneRoot = (row || component.el).cloneNode(true);
-
-    // Find the component within the cloned root (it may be the root itself).
-    const compInClone = row
-      ? cloneRoot.querySelector('#' + cssEsc(component.el.id)) ||
-        cloneRoot.querySelector('.' + [...component.el.classList].join('.')) ||
-        cloneRoot
-      : cloneRoot;
-
-    const ok = appendOneItem(compInClone, component.type, component.detector.itemSel);
-    if (!ok) return null;
-
-    // If we cloned a full row, it already has the correct wrapper — return as-is.
-    // If we only had the bare component, wrap it in a row.
-    const finalHTML = row ? cloneRoot.outerHTML : wrapInRow(cloneRoot.outerHTML);
-    return pasteSafe(finalHTML);
-  }
-
-  // NOTE on paste vs direct-write for structured components:
-  // TinyMCE's paste *event* filter can strip contenteditable="false" chrome
-  // (the row wrapper, deletion-guards). Writing via the API does NOT run that
-  // filter, so direct-write preserves the structure perfectly. For the clipboard
-  // path we return the markup unchanged — modern TinyMCE keeps most of it, but
-  // if you see chrome stripped, turn on Direct-write mode for a clean result.
-  function pasteSafe(html) {
-    return html;
+  // Append one new item to a component. Returns true on success.
+  function appendOneItem(compEl, type, itemSel) {
+    const items = itemsBehaviour(type);
+    return !!items && items.append(compEl, itemSel, itemToken());
   }
 
   // ─── COMPONENT CONVERSION ───────────────────────────────────────────────────
@@ -3144,16 +3916,10 @@
   // then re-emit them as a different component type. This powers
   // accordion <-> tabs <-> flipcards conversion.
 
+  // Convertible "kind" of an element ('accordion', 'flipcards'...), else null.
   function componentKind(el) {
-    if (el.matches('.flip-cards')) return 'flipcards';
-    if (el.matches('.horizontal-tabs')) return 'horizontal-tabs';
-    if (el.matches('.vertical-tabs-wrapper')) return 'vertical-tabs';
-    if (el.matches('.accordion')) {
-      if (el.classList.contains('numbered-accordion')) return 'numbered-accordion';
-      if (el.querySelector('.accordion-button.icon-header')) return 'icon-accordion';
-      return 'accordion';
-    }
-    return null;
+    const def = COMPONENT_DETECTORS.find(d => d.kind && el.matches(d.sel) && (!d.match || d.match(el)));
+    return def ? def.kind : null;
   }
 
   // Pull { heading, bodyHTML } pairs out of any supported component.
@@ -3305,54 +4071,16 @@
 
   // Given the click target and component, find the specific item element.
   function findClickedItem(compEl, tgt, type) {
-    if (type === 'Flipcards') {
-      const fcc = tgt.closest('.flip-card-container');
-      return fcc ? fcc.closest('[class*="col-"]') || fcc : null;
-    }
-    if (type === 'Horizontal Tabs' || type === 'Vertical Tabs') {
-      // clicked nav item, or clicked a pane (map pane back to its nav li)
-      const li = tgt.closest('.nav-item');
-      if (li) return li;
-      const pane = tgt.closest('.tab-pane');
-      if (pane && pane.id) {
-        const link = compEl.querySelector(`.nav-link[data-bs-target="#${cssEsc(pane.id)}"]`)
-          || (compEl.parentElement && compEl.parentElement.querySelector(`.nav-link[data-bs-target="#${cssEsc(pane.id)}"]`));
-        return link ? (link.closest('.nav-item') || link) : null;
-      }
-      return null;
-    }
-    if (type === 'Text Carousel' || type === 'Image Carousel') {
-      return tgt.closest('.carousel-item');
-    }
-    if (type === 'Reveal Table') {
-      return tgt.closest('tbody tr');
-    }
-    // accordions + icon list
-    if (type === 'Icon List') return tgt.closest('li');
-    if (type === 'Timeline') return tgt.closest('.timeline-item');
-    return tgt.closest('.accordion-item');
+    const def = TYPE_DEF[type];
+    return def?.items ? def.items.clicked(compEl, tgt, def.itemSel) : null;
   }
 
   // ─── COMPONENT UTILITY OPS ──────────────────────────────────────────────────
   // Shared across card/component/image/iframe menus. `el` is always the
   // component's own element (never the row), so these work correctly on
   // components nested inside other components (e.g. a card inside a card).
-  // ─── CONTENT SLOTS (insert INTO a component) ───────────────────────────────
-  // A "slot" is the editable region that holds a component item's content:
-  // card body, accordion body, tab pane, flip-card front/back, carousel slide,
-  // click-and-reveal body, table cell. contentSlotFor() finds the slot for the
-  // item under the click; insertComponentIntoSlot() drops a library component
-  // into it (after the clicked block if there is one, else at the end).
-  const CONTENT_SLOT_SEL = '.card-body [contenteditable="true"], .accordion-body [contenteditable="true"], ' +
-    '.tab-pane [contenteditable="true"], .flip-card-front-content [contenteditable="true"], ' +
-    '.flip-card-back-body [contenteditable="true"], .text-carousel-content [contenteditable="true"], ' +
-    '.carousel-caption [contenteditable="true"], .reveal-item .collapse [contenteditable="true"], ' +
-    '.timeline-content > div[contenteditable="true"]';
-
-  function firstEditable(root) {
-    return root ? root.querySelector('[contenteditable="true"]:not(.deletion-guard)') : null;
-  }
-
+  // ─── CONTENT SLOTS ─────────────────────────────────────────────────────────
+  // Editable regions inside components; placement markers appear in these.
   // Child of `kids` whose vertical extent is closest to clientY.
   function nearestChildByY(kids, y) {
     let best = null, bestD = Infinity;
@@ -3380,83 +4108,6 @@
       if (s) return s;
     }
     return null;
-  }
-
-  // Slot info for the item under the click: { slot, afterEl, label } or null.
-  function contentSlotFor(compEl, tgt, type) {
-    const el = tgt && tgt.nodeType === 3 ? tgt.parentElement : tgt;
-    if (!el || !el.closest) return null;
-    const doc = compEl.ownerDocument;
-    let slot = null, label = 'this item';
-    if (compEl.matches('.accordion')) {
-      const item = el.closest('.accordion-item');
-      slot = item ? firstEditable(item.querySelector('.accordion-body')) : null;
-      label = 'this accordion item';
-    } else if (compEl.matches('.horizontal-tabs, .vertical-tabs-wrapper')) {
-      let pane = el.closest('.tab-pane');
-      if (!pane) {
-        const li = el.closest('.nav-item');
-        const link = li && li.querySelector('.nav-link');
-        const id = link ? (link.getAttribute('data-bs-target') || '').replace(/^#/, '') : '';
-        pane = id ? doc.getElementById(id) : null;
-      }
-      if (!pane) {
-        const content = compEl.matches('.vertical-tabs-wrapper') ? compEl : compEl.nextElementSibling;
-        pane = content ? content.querySelector('.tab-pane.active') : null;
-      }
-      slot = pane ? (pane.querySelector(':scope > [contenteditable="true"]') || firstEditable(pane)) : null;
-      label = 'this tab';
-    } else if (compEl.matches('.flip-cards')) {
-      const item = el.closest('.flip-card-container');
-      if (item) {
-        const back = !!el.closest('.flip-card-back');
-        slot = back ? firstEditable(item.querySelector('.flip-card-back-body')) : firstEditable(item.querySelector('.flip-card-front-content'));
-        label = back ? 'this flip card (back)' : 'this flip card (front)';
-      }
-    } else if (compEl.matches('.text-carousel, .image-carousel')) {
-      const item = el.closest('.carousel-item') || compEl.querySelector('.carousel-item.active');
-      if (item) slot = firstEditable(item.querySelector(compEl.matches('.text-carousel') ? '.text-carousel-content' : '.carousel-caption'));
-      label = 'this slide';
-    } else if (compEl.matches('.timeline')) {
-      const item = el.closest('.timeline-item') || compEl.querySelector('.timeline-item:last-child');
-      const boxes = item ? item.querySelectorAll('.timeline-content > div[contenteditable="true"]') : [];
-      slot = boxes.length ? boxes[boxes.length - 1] : null;
-      label = 'this timeline entry';
-    } else if (compEl.matches('.reveal-container')) {
-      slot = firstEditable(compEl.querySelector('.reveal-item .collapse'));
-      label = 'this reveal';
-    }
-    if (!slot) return null;
-    return { slot, afterEl: directChildOf(slot, tgt), label };
-  }
-
-  function insertComponentIntoSlot(entry, info) {
-    const html = entry.build();
-    const didWrite = tinyWrite(() => {
-      const component = extractShellComponent(html);
-      if (info.afterEl && info.afterEl.parentNode === info.slot) info.slot.insertBefore(component, info.afterEl.nextSibling);
-      else info.slot.appendChild(component);
-    }, 'insertComponentIntoSlot ' + entry.label, { ungated: true });
-    if (didWrite) { toast(`✓ ${entry.label} inserted inside ${info.label}`, 'success'); scheduleAudit(); refreshComponentList(); }
-    else toast('Editor API unavailable', 'warn');
-  }
-
-  // "▸ Insert component inside …" menu item. slotFn returns slot info or null
-  // (null shows the item disabled, with a hint).
-  function appendInsertInsideButton(menu, slotFn, x, y) {
-    let info = null;
-    try { info = slotFn(); } catch (err) { dbg('slot lookup failed', err); }
-    const btn = document.createElement('button');
-    if (info) {
-      btn.textContent = `▸ Insert component inside ${info.label}…`;
-      btn.title = info.afterEl ? 'Adds a library component after the block you clicked, inside this item' : "Adds a library component at the end of this item's content";
-      btn.addEventListener('click', (e) => { e.stopPropagation(); openInsertComponentMenu(x, y, null, null, false, null, info); });
-    } else {
-      btn.textContent = '▸ Insert component inside…';
-      btn.disabled = true;
-      btn.title = 'Right-click inside an item (not on the component edge) to insert into it';
-    }
-    menu.appendChild(btn);
   }
 
   // The block under the click, for "insert next to the clicked block". Takes the
@@ -3556,7 +4207,7 @@
     menu.appendChild(d);
   }
 
-  function appendQuickItems(menu, el, x, y, slotFn) {
+  function appendQuickItems(menu, el) {
     const clickedBlock = blockAtPoint(_ctxTgt);
     if (clickedBlock) {
       const tag = clickedBlock.tagName.toLowerCase();
@@ -3567,19 +4218,12 @@
       hint.textContent = 'this ' + (tag === 'p' ? 'paragraph' : tag);
       btn.appendChild(hint);
     }
-    if (slotFn) appendInsertInsideButton(menu, slotFn, x, y);
   }
 
-  function appendInsertGroup(menu, el, x, y, slotFn) {
+  function appendInsertGroup(menu, el, x, y) {
     const noun = nounFor(el);
     utilHead(menu, 'Insert', 'bb-ctx-sub');
-    if (slotFn) {
-      utilHead(menu, `In this ${noun}`);
-      appendInsertInsideButton(menu, slotFn, x, y);
-    }
     utilHead(menu, `Around this ${noun}`);
-    utilOpen(menu, `Insert component after ${noun}`, () => openInsertComponentMenu(x, y, null, null, false, el),
-      'Adds a new component from the library directly after this one, in the same parent');
     utilBtn(menu, `Add paragraph after ${noun}`, () => addParagraphAfterElement(el), 'Inserts an empty paragraph directly after this whole component, even when nested');
     utilBtn(menu, `Add line break above ${noun}`, () => insertBrAdjacent(el, 'before'));
     utilBtn(menu, `Add line break below ${noun}`, () => insertBrAdjacent(el, 'after'));
@@ -3605,9 +4249,9 @@
 
   // Standard set for menus that do not need their own groups in between
   // (image, iframe...): quick actions, Insert, Copy.
-  function appendComponentUtilityItems(menu, el, x, y, slotFn) {
-    appendQuickItems(menu, el, x, y, slotFn);
-    appendInsertGroup(menu, el, x, y, slotFn);
+  function appendComponentUtilityItems(menu, el, x, y) {
+    appendQuickItems(menu, el);
+    appendInsertGroup(menu, el, x, y);
     appendCopyGroup(menu, el);
   }
 
@@ -3621,7 +4265,7 @@
     menu.id = 'bb-component-menu';
     menu.className = 'bb-ctx-menu';
     menu.innerHTML = `<div class="bb-ctx-title">${type || 'Component'}</div>`;
-    appendQuickItems(menu, compEl, x, y, () => contentSlotFor(compEl, tgt, type));
+    appendQuickItems(menu, compEl);
 
     const add = (label, fn, danger) => {
       const btn = document.createElement('button');
@@ -3629,6 +4273,7 @@
       if (danger) btn.classList.add('bb-danger');
       btn.addEventListener('click', () => { fn(); closeAnyMenu(); });
       menu.appendChild(btn);
+      return btn;
     };
 
     // Item-level operations (only if we identified the clicked item)
@@ -3637,10 +4282,10 @@
       sub.className = 'bb-ctx-sub';
       sub.textContent = 'This item';
       menu.appendChild(sub);
-      add('↑ Move up', () => moveItem(compEl, item, type, -1));
-      add('↓ Move down', () => moveItem(compEl, item, type, +1));
-      add('⧉ Duplicate item', () => duplicateItem(compEl, item, type));
-      add('✕ Delete item', () => deleteItem(compEl, item, type), true);
+      add('↑ Move up', () => moveItem(compEl, item, type, -1)).__bbTarget = item;
+      add('↓ Move down', () => moveItem(compEl, item, type, +1)).__bbTarget = item;
+      add('⧉ Duplicate item', () => duplicateItem(compEl, item, type)).__bbTarget = item;
+      add('✕ Delete item', () => deleteItem(compEl, item, type), true).__bbTarget = item;
     }
 
     // Component-level operations
@@ -3649,29 +4294,6 @@
     sub2.textContent = 'Component';
     menu.appendChild(sub2);
     add('⧉ Duplicate component', () => duplicateComponent(compEl));
-
-    // Add / remove item — mirrors the docked panel's +1 / -1 controls, for
-    // components whose item count can vary (flipcards, accordions, tabs,
-    // carousels, reveal table, icon list).
-    if (type && COMP_REPLACEABLE_TYPES.includes(type)) {
-      const comps = detectComponents();
-      const comp = comps.find(c => c.el === compEl)
-        || comps.find(c => compEl.contains(c.el) || c.el.contains(compEl));
-      if (comp) {
-        add('+ Add item', () => {
-          if (addItemDirect(comp)) {
-            toast(`✓ Added one item to ${comp.type}`, 'success');
-            scheduleAudit();
-            refreshComponentList();
-          } else {
-            toast('Could not add item — see console', 'error');
-          }
-        });
-        if (comp.count && comp.count > 1) {
-          add('− Remove last item', () => deleteLastItem(comp), true);
-        }
-      }
-    }
 
     // Swap accordion variant (normal / numbered / icon). Transcript accordions excluded.
     const accKind = componentKind(compEl);
@@ -3682,44 +4304,23 @@
       });
     }
 
-    // Convert (only for header+content types)
-    const kind = componentKind(compEl);
-    const convertibleKinds = ['accordion','numbered-accordion','icon-accordion','horizontal-tabs','vertical-tabs','flipcards'];
-    if (kind && convertibleKinds.includes(kind)) {
-      const family = (kind === 'numbered-accordion' || kind === 'icon-accordion') ? 'accordion' : kind;
-      CONVERT_TARGETS.forEach(t => {
-        if (t.kind === family) return;
+    // Convert (only for header + content types)
+    const def = TYPE_DEF[type];
+    if (def?.pairs) {
+      CONVERT_TARGETS.filter(t => t.kind !== def.family).forEach(t => {
         add('→ Convert to ' + t.label, () => {
-          const pairs = extractPairs(compEl, kind);
-          doConvert(compEl, pairs, t.kind);
-        });
-      });
-    }
-    // Convert FROM reveal table / carousel (to accordion/tabs/flipcards)
-    if (kind === null && (type === 'Reveal Table' || type === 'Text Carousel' || type === 'Image Carousel')) {
-      CONVERT_TARGETS.forEach(t => {
-        add('→ Convert to ' + t.label, () => {
-          const pairs = extractPairsGeneric(compEl, type);
+          const pairs = def.pairs(compEl);
           if (!pairs.length) { toast('Nothing to convert', 'warn'); return; }
           doConvert(compEl, pairs, t.kind);
         });
       });
     }
 
-    appendInsertGroup(menu, compEl, x, y, () => contentSlotFor(compEl, tgt, type));
+    appendInsertGroup(menu, compEl, x, y);
     appendCopyGroup(menu, compEl);
     positionMenu(menu, x, y);
   }
 
-  // The container that holds the repeatable items, per type.
-  function itemsContainer(compEl, type) {
-    if (type === 'Flipcards') return compEl.querySelector('.flip-cards') ? compEl : compEl;
-    if (type === 'Horizontal Tabs' || type === 'Vertical Tabs') return compEl.querySelector('.nav, .nav-tabs') || compEl;
-    if (type === 'Text Carousel' || type === 'Image Carousel') return compEl.querySelector('.carousel-inner');
-    if (type === 'Reveal Table') return compEl.querySelector('tbody');
-    if (type === 'Icon List') return compEl.querySelector('.icon-list') || compEl;
-    return compEl; // accordions: items are direct children
-  }
 
   // Move an item up/-1 or down/+1 among its siblings, keeping paired panes
   // (tabs) and rebalancing (flipcards/carousels) in sync.
@@ -3734,12 +4335,7 @@
       if (dir < 0) parent.insertBefore(item, swapWith);
       else parent.insertBefore(swapWith, item);
 
-      // Tabs: move the matching pane too
-      if (type === 'Horizontal Tabs' || type === 'Vertical Tabs') {
-        moveTabPane(compEl, item, dir);
-      }
-      // Carousels: re-sequence ids/labels and indicators after reordering
-      if (type === 'Text Carousel' || type === 'Image Carousel') resequenceCarousel(compEl);
+      itemsBehaviour(type)?.moved(compEl, item, dir);
     }, 'moveItem ' + dir, { ungated: true });
     if (didWrite) { toast(dir < 0 ? '✓ Moved up' : '✓ Moved down', 'success'); scheduleAudit(); refreshComponentList(); }
   }
@@ -3792,74 +4388,14 @@
 
   function deleteItem(compEl, item, type) {
     const didWrite = tinyWrite(() => {
-      // Tabs: remove the paired pane too
-      if (type === 'Horizontal Tabs' || type === 'Vertical Tabs') {
-        const link = item.querySelector('.nav-link') || item;
-        const target = link.getAttribute('data-bs-target');
-        const tabContent = findTabContent(compEl);
-        if (target && tabContent) { const p = tabContent.querySelector(target); if (p) p.remove(); }
-        const wasActive = link.classList.contains('active');
-        item.remove();
-        // if we removed the active tab, activate the first remaining
-        if (wasActive) {
-          const firstLink = compEl.querySelector('.nav-link');
-          const firstPane = tabContent && tabContent.querySelector('.tab-pane');
-          if (firstLink) { firstLink.classList.add('active'); firstLink.setAttribute('aria-selected', 'true'); }
-          if (firstPane) firstPane.classList.add('active', 'show');
-        }
-      } else {
-        item.remove();
-      }
-      if (type === 'Flipcards') rebalanceFlipCards(compEl.querySelector('.flip-cards') || compEl);
-      if (type === 'Text Carousel' || type === 'Image Carousel') {
-        // ensure one slide stays active
-        const inner = compEl.querySelector('.carousel-inner');
-        if (inner && !inner.querySelector('.carousel-item.active')) {
-          const first = inner.querySelector('.carousel-item');
-          if (first) first.classList.add('active');
-        }
-        resequenceCarousel(compEl);
-      }
+      itemsBehaviour(type)?.remove(compEl, item);
     }, 'deleteItem', { ungated: true });
     if (didWrite) { toast('✓ Item deleted', 'success'); scheduleAudit(); refreshComponentList(); }
   }
 
   function duplicateItem(compEl, item, type) {
     const didWrite = tinyWrite(() => {
-      const token = Date.now().toString(36).slice(-4) + Math.floor(Math.random() * 99);
-      if (type === 'Horizontal Tabs' || type === 'Vertical Tabs') {
-        // reuse appendOneItem's pairing logic by cloning this specific item
-        const clone = item.cloneNode(true);
-        const link = clone.querySelector('.nav-link') || clone;
-        const origLink = item.querySelector('.nav-link') || item;
-        const oldTarget = origLink.getAttribute('data-bs-target');
-        const oldPaneId = oldTarget ? oldTarget.slice(1) : null;
-        const newPaneId = (oldPaneId || 'pane') + '-' + token;
-        const newTabId = (origLink.id || 'tab') + '-' + token;
-        link.id = newTabId;
-        link.setAttribute('data-bs-target', '#' + newPaneId);
-        link.setAttribute('aria-controls', newPaneId);
-        link.setAttribute('aria-selected', 'false');
-        link.classList.remove('active');
-        item.parentNode.insertBefore(clone, item.nextSibling);
-        // clone the pane
-        const tabContent = findTabContent(compEl);
-        if (oldPaneId && tabContent) {
-          const pane = tabContent.querySelector('#' + cssEsc(oldPaneId));
-          if (pane) {
-            const pc = pane.cloneNode(true);
-            pc.id = newPaneId; pc.classList.remove('active', 'show');
-            pc.setAttribute('aria-labelledby', newTabId);
-            pane.parentNode.insertBefore(pc, pane.nextSibling);
-          }
-        }
-      } else {
-        const clone = item.cloneNode(true);
-        reidSubtree(clone, token);
-        item.parentNode.insertBefore(clone, item.nextSibling);
-        if (type === 'Flipcards') rebalanceFlipCards(compEl.querySelector('.flip-cards') || compEl);
-        if (type === 'Text Carousel' || type === 'Image Carousel') resequenceCarousel(compEl);
-      }
+      itemsBehaviour(type)?.duplicate(compEl, item, itemToken());
     }, 'duplicateItem', { ungated: true });
     if (didWrite) { toast('✓ Item duplicated', 'success'); scheduleAudit(); refreshComponentList(); }
   }
@@ -3870,9 +4406,7 @@
       const row = compEl.closest('.row.wysiwyg-mode');
       // Nested inside another component (card, accordion, tab pane...): copy just
       // this component. Otherwise copy the whole row it sits in.
-      const outer = compEl.parentElement && compEl.parentElement.closest(
-        '.card, .accordion, .horizontal-tabs, .vertical-tabs-wrapper, .flip-cards, .text-carousel, ' +
-        '.image-carousel, .reveal-table, .timeline, .reveal-container, .tab-content');
+      const outer = compEl.parentElement && compEl.parentElement.closest(CONTAINER_SEL);
       const nested = !!(outer && row && row.contains(outer));
       const source = nested ? compEl : (row || compEl);
       const clone = source.cloneNode(true);
@@ -3920,45 +4454,6 @@
     { kind: 'flipcards',       label: 'Flip cards' },
   ];
 
-  function openConvertMenu(el, x, y) {
-    closeAnyMenu();
-    const kind = componentKind(el);
-    dbg('openConvertMenu. source kind=', kind);
-    if (!kind) { toast('Unrecognised component', 'error'); return; }
-
-    const pairs = extractPairs(el, kind);
-    dbg('extracted pairs:', pairs.length, pairs);
-
-    const menu = document.createElement('div');
-    menu.id = 'bb-convert-menu';
-    menu.className = 'bb-ctx-menu';
-    menu.innerHTML = `<div class="bb-ctx-title">Convert (${pairs.length} item${pairs.length === 1 ? '' : 's'}) to…</div>`;
-
-    // Map the source kind to a "family" so we skip the right target. All three
-    // accordion variants share the 'accordion' target.
-    const family = (kind === 'numbered-accordion' || kind === 'icon-accordion') ? 'accordion' : kind;
-
-    CONVERT_TARGETS.forEach(t => {
-      if (t.kind === family) return; // skip converting to the same family
-      const btn = document.createElement('button');
-      btn.textContent = '→ ' + t.label;
-      btn.addEventListener('click', () => {
-        doConvert(el, pairs, t.kind);
-        closeAnyMenu();
-      });
-      menu.appendChild(btn);
-    });
-
-    if (!pairs.length) {
-      const note = document.createElement('div');
-      note.className = 'bb-ctx-title';
-      note.style.color = '#dc3545';
-      note.textContent = 'No items found to convert.';
-      menu.appendChild(note);
-    }
-
-    positionMenu(menu, x, y);
-  }
 
   const ACCORDION_VARIANTS = [
     { kind: 'accordion',          label: 'Normal accordion' },
@@ -4230,11 +4725,6 @@
       menu.appendChild(btn);
     });
 
-    appendInsertInsideButton(menu, () => {
-      const slot = cellEl.isContentEditable ? cellEl : firstEditable(cellEl);
-      return slot ? { slot, afterEl: _ctxTgt ? directChildOf(slot, _ctxTgt) : null, label: 'this cell' } : null;
-    }, x, y);
-
     positionMenu(menu, x, y);
   }
 
@@ -4273,108 +4763,6 @@
   // These mutate the live component in place via the TinyMCE API. For tabs they
   // keep nav + pane in sync. They operate on the LAST item to keep the UI simple
   // (a future version could let you pick which item).
-
-  function itemSelectorFor(comp) {
-    return comp.detector.itemSel; // e.g. '.accordion-item', '.nav-item', etc.
-  }
-
-  function deleteLastItem(comp) {
-    const sel = itemSelectorFor(comp);
-    if (!sel) { toast('This component has no removable items', 'error'); return; }
-
-    const didWrite = tinyWrite(() => {
-      const items = comp.el.querySelectorAll(sel);
-      if (items.length <= 1) throw new Error('only one item left');
-      const last = items[items.length - 1];
-
-      // Tabs: also remove the matching pane
-      if (comp.type === 'Horizontal Tabs' || comp.type === 'Vertical Tabs') {
-        const btn = last.querySelector('[data-bs-target]');
-        const targetSel = btn && btn.getAttribute('data-bs-target');
-        last.remove();
-        if (targetSel) {
-          const pane = comp.el.querySelector(targetSel);
-          if (pane) pane.remove();
-        }
-      } else {
-        last.remove();
-      }
-    }, 'deleteLastItem ' + comp.type);
-
-    if (didWrite) {
-      toast(`✓ Removed last item from ${comp.type}`, 'success');
-      scheduleAudit();
-      refreshComponentList();
-    } else {
-      toast('Delete needs API mode on (and >1 item)', 'warn');
-    }
-  }
-
-  function duplicateLastItem(comp) {
-    const sel = itemSelectorFor(comp);
-    if (!sel) { toast('This component has no duplicable items', 'error'); return; }
-
-    const didWrite = tinyWrite(() => {
-      const items = comp.el.querySelectorAll(sel);
-      if (!items.length) throw new Error('no items');
-      const last = items[items.length - 1];
-
-      if (comp.type === 'Horizontal Tabs' || comp.type === 'Vertical Tabs') {
-        // Duplicate nav item and its pane, giving fresh ids
-        const navClone = last.cloneNode(true);
-        const btn = last.querySelector('[data-bs-target]');
-        const oldTarget = btn && btn.getAttribute('data-bs-target'); // "#id"
-        const oldId = oldTarget ? oldTarget.slice(1) : null;
-        const newId = uid('tab');
-
-        // rewire the clone's button to the new pane id
-        const cloneBtn = navClone.querySelector('[data-bs-target]');
-        if (cloneBtn) {
-          cloneBtn.setAttribute('data-bs-target', '#' + newId);
-          cloneBtn.setAttribute('aria-controls', newId);
-          cloneBtn.setAttribute('aria-selected', 'false');
-          cloneBtn.classList.remove('active');
-        }
-        const navLinkClone = navClone.classList.contains('nav-link') ? navClone : navClone.querySelector('.nav-link');
-        if (navLinkClone) navLinkClone.classList.remove('active');
-        last.parentNode.appendChild(navClone);
-
-        // clone the pane
-        if (oldId) {
-          const pane = comp.el.querySelector('#' + cssEsc(oldId));
-          if (pane) {
-            const paneClone = pane.cloneNode(true);
-            paneClone.id = newId;
-            paneClone.classList.remove('active', 'show');
-            pane.parentNode.appendChild(paneClone);
-          }
-        }
-      } else {
-        // Generic: clone the last item, strip/replace ids to keep them unique
-        const clone = last.cloneNode(true);
-        // Re-id any id-bearing descendants by suffixing a fresh token
-        const token = Date.now().toString(36).slice(-4);
-        clone.querySelectorAll('[id]').forEach(n => {
-          const newId = n.id + '-' + token;
-          // fix references that point at the old id within the clone
-          const old = n.id;
-          n.id = newId;
-          clone.querySelectorAll(`[data-bs-target="#${old}"]`).forEach(r => r.setAttribute('data-bs-target', '#' + newId));
-          clone.querySelectorAll(`[aria-controls="${old}"]`).forEach(r => r.setAttribute('aria-controls', newId));
-          clone.querySelectorAll(`[aria-labelledby="${old}"]`).forEach(r => r.setAttribute('aria-labelledby', newId));
-        });
-        last.parentNode.appendChild(clone);
-      }
-    }, 'duplicateLastItem ' + comp.type);
-
-    if (didWrite) {
-      toast(`✓ Duplicated last item of ${comp.type}`, 'success');
-      scheduleAudit();
-      refreshComponentList();
-    } else {
-      toast('Duplicate needs API mode on', 'warn');
-    }
-  }
 
   // ─── ICON SWAP MODAL ────────────────────────────────────────────────────────
   function buildIconSwapModal() {
@@ -4582,7 +4970,7 @@
     // press the leader (default Alt+B), release, then within ~1.2s press an
     // action key. The combination only means something inside that short armed
     // window, so it can't collide with native shortcuts.
-    //   Alt+B then R  → insert a plain row at the caret
+    //   Alt+B then R  → place an empty row (pick the spot)
     //   Alt+B then F  → run fix/repair
     //   Alt+B then M  → minimise / restore the panel
     const onLeaderKey = (e) => {
@@ -4597,9 +4985,13 @@
       const k = (e.key || '').toLowerCase();
       let handled = true;
       if (k === 'r') {
-        // Insert a plain row at the caret directly — no colour submenu.
+        // Choose where an empty row goes.
         syncTinyRefs();
-        insertRow('', null, null);
+        if (tinyDoc) {
+          setMinimized(false);
+          showTab('add');
+          startPlacement({ kind: 'block', label: 'Empty row', html: TPL.wrapRow('<p><br></p>'), rowOnly: true });
+        }
       } else if (k === 'f') {
         syncTinyRefs(); runFixPage();
       } else if (k === 'm') {
@@ -4626,7 +5018,7 @@
     if (!_leaderHintEl) {
       _leaderHintEl = document.createElement('div');
       _leaderHintEl.id = 'bb-leader-hint';
-      _leaderHintEl.innerHTML = 'BB: <b>R</b> insert row · <b>F</b> fix · <b>M</b> min · <b>D</b> direct-write';
+      _leaderHintEl.innerHTML = 'BB: <b>R</b> empty row · <b>F</b> fix · <b>M</b> min · <b>D</b> direct-write';
       document.body.appendChild(_leaderHintEl);
     }
     _leaderHintEl.style.display = 'block';
@@ -4647,9 +5039,9 @@
     { key: 'image', sel: 'img', color: '#6f42c1', label: 'Image: figure / decorative / transcript / search' },
     { key: 'icon',  sel: 'i[class*="bi-"]', color: '#0d6efd', label: 'Icon: swap (one or all)' },
     { key: 'cell',  sel: 'td, th', color: '#198754', label: 'Table cell: colour / rows / cols' },
-    { key: 'component', sel: '.accordion, .horizontal-tabs, .vertical-tabs-wrapper, .flip-cards, .text-carousel, .image-carousel, .reveal-table', color: '#fd7e14', label: 'Component: move / delete / duplicate / convert' },
+    { key: 'component', sel: COMPONENT_SEL, color: '#fd7e14', label: 'Component: move / delete / duplicate / convert' },
     { key: 'youtube', sel: 'iframe[src*="youtube.com/embed/"], iframe[src*="youtube-nocookie.com/embed/"]', color: '#dc3545', label: 'YouTube: privacy-mode toggle' },
-    { key: 'row',   sel: '.row.wysiwyg-mode', color: '#d63384', label: 'Row: colour / insert / PDF / align / strip / delete' },
+    { key: 'row',   sel: '.row.wysiwyg-mode', color: '#d63384', label: 'Row: colour / add / PDF / align / strip / delete' },
   ];
 
   function showAltHints() {
@@ -4687,7 +5079,7 @@
       els.forEach(el => {
         // For rows: if the row contains a component we outline separately, skip
         // it to avoid a big overlapping box.
-        if (cat.key === 'row' && el.querySelector('.accordion, .horizontal-tabs, .vertical-tabs-wrapper, .flip-cards, .text-carousel, .image-carousel, .reveal-table, table')) {
+        if (cat.key === 'row' && el.querySelector(COMPONENT_SEL + ', table')) {
           return;
         }
         const r = el.getBoundingClientRect();
@@ -4787,8 +5179,6 @@
     const hasSelection = !!(selText && selText.trim().length > 0);
 
     const x = e.clientX, y = e.clientY;
-    const COMP_SEL = '.accordion, .horizontal-tabs, .vertical-tabs-wrapper, .flip-cards, ' +
-                     '.text-carousel, .image-carousel, .reveal-table, .timeline';
     const YT_SEL = 'iframe[src*="youtube.com/embed/"], iframe[src*="youtube-nocookie.com/embed/"]';
 
     // Returns [label, opener] for a node, or null. Checked deepest-first.
@@ -4815,7 +5205,7 @@
       if (n.matches('.pdf-container')) return ['pdf-embed-menu', () => openPdfEmbedMenu(n, x, y)];
       if (n.matches('.reveal-container')) return ['reveal-menu', () => openRevealMenu(n, tgt, x, y)];
       if (n.matches('.card')) return ['card-menu', () => openCardMenu(n, x, y, tgt)];
-      if (n.matches(COMP_SEL)) return ['component-menu', () => openComponentMenu(n, tgt, x, y)];
+      if (n.matches(COMPONENT_SEL)) return ['component-menu', () => openComponentMenu(n, tgt, x, y)];
       // A horizontal tab's content pane is a sibling of its <ul>, so map it
       // back to the owning tab component.
       if (n.matches('.tab-content')) {
@@ -4841,9 +5231,17 @@
       }
     }
 
-    // Nothing under the cursor (e.g. the gap between rows) -> insert row at caret.
-    claim('insert-row-here (no row under cursor)');
-    openInsertRowMenu(x, y);
+    // Nothing under the cursor (e.g. the gap between rows) -> offer Add component.
+    claim('add-here (no row under cursor)');
+    closeAnyMenu();
+    const gapMenu = document.createElement('div');
+    gapMenu.id = 'bb-insertrow-menu';
+    gapMenu.className = 'bb-ctx-menu';
+    const addBtn = document.createElement('button');
+    addBtn.textContent = '+ Add component…';
+    addBtn.addEventListener('click', () => { closeAnyMenu(); openAdd({ x, y }); });
+    gapMenu.appendChild(addBtn);
+    positionMenu(gapMenu, x, y);
   }
 
   // (Paragraph→columns menu removed — these conversions now live in the
@@ -4867,7 +5265,7 @@
   ];
   const ALL_ROW_COLOUR_CLASSES = ROW_COLOURS.map(c => c.cls).filter(Boolean);
 
-  // ─── ROW MENU (colour + insert row here) ────────────────────────────────────
+  // ─── ROW MENU (colour, split, PDF, delete) ────────────────────────────────────
   // Insert a single-item "Video References" icon accordion as the next
   // sibling of the video iframe itself, regardless of what wraps it (card,
   // column, etc). Matches the markup shape addIconAccordionItem/
@@ -4925,24 +5323,6 @@
       ROW_COLOURS.map(c => ({ value: c.cls, label: c.label.replace(' (plain)', ''), bg: c.cls || 'none' })),
       current, v => applyRowColour(rowEl, v), 'sq'));
 
-    // Insert-row-here entries (caret is in/near this row)
-    const sep = document.createElement('div');
-    sep.className = 'bb-ctx-sub';
-    sep.textContent = 'Insert row';
-    menu.appendChild(sep);
-    [['before', '↑ Insert row above'], ['after', '↓ Insert row below']].forEach(([pos, label]) => {
-      const btn = document.createElement('button');
-      btn.textContent = label;
-      btn.addEventListener('click', () => {
-        // Insert a plain (uncoloured) row directly — no colour submenu when
-        // adding from within a row. Recolour afterwards via the row menu if
-        // needed. (The gap/caret insert still offers the full colour list.)
-        insertRow('', rowEl, pos);
-        closeAnyMenu();
-      });
-      menu.appendChild(btn);
-    });
-
       // Split this row in two at the clicked point.
     const splitBtn = document.createElement('button');
     splitBtn.textContent = '✂ Split row here';
@@ -4956,23 +5336,6 @@
     addParaBtn.title = "Adds an empty paragraph as the last item inside this row's content and puts the cursor in it";
     addParaBtn.addEventListener('click', () => { addParagraphToRow(rowEl); closeAnyMenu(); });
     menu.appendChild(addParaBtn);
-
-    // Insert a library component right after the clicked block (i.e. "at
-    // cursor position") rather than as a whole new row.
-    const editableForInsert = rowEl.querySelector('.editable-row-content');
-    const clickedBlock = editableForInsert ? directChildOf(editableForInsert, tgt) : null;
-    if (clickedBlock) {
-      const insertHereBtn = document.createElement('button');
-      insertHereBtn.textContent = '▸ Insert component at clicked block…';
-      insertHereBtn.title = 'Adds a library component right after the block you clicked, within this row';
-      insertHereBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const cur = document.getElementById('bb-row-menu');
-        if (cur) cur.remove();
-        openInsertComponentMenu(x, y, null, null, false, clickedBlock);
-      });
-      menu.appendChild(insertHereBtn);
-    }
 
     // Insert a PDF embed into this row's content.
     const pdfBtn = document.createElement('button');
@@ -5375,40 +5738,6 @@ function addParagraphToRow(rowEl) {
   else toast('Editor API unavailable', 'warn');
 }
 
-  // Inspect what meaningful content a row holds, so we can warn when moving the
-  // row will carry MORE than the single component the user clicked. Structural
-  // chrome (deletion-guard, editable-row-content, col-* wrappers) doesn't count —
-  // we count detected components, images, and non-empty standalone text blocks.
-  function rowContentSummary(rowEl) {
-    const editable = rowEl.querySelector('.editable-row-content') || rowEl;
-    const sels = COMPONENT_DETECTORS.map(d => d.sel).join(',');
-    // distinct top-most component elements inside the row
-    const comps = [];
-    const seen = new Set();
-    editable.querySelectorAll(sels).forEach(el => {
-      // skip if nested inside another already-collected component
-      if (comps.some(c => c.contains(el))) return;
-      // skip if this is an ancestor of one we have — replace
-      for (let i = comps.length - 1; i >= 0; i--) {
-        if (el.contains(comps[i])) comps.splice(i, 1);
-      }
-      if (!seen.has(el)) { seen.add(el); comps.push(el); }
-    });
-    // standalone images not already inside a counted component
-    let images = 0;
-    editable.querySelectorAll('img').forEach(img => {
-      if (!comps.some(c => c.contains(img))) images++;
-    });
-    // non-empty text blocks (paragraphs/headings/lists) not inside a component
-    let textBlocks = 0;
-    editable.querySelectorAll('p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote').forEach(b => {
-      if (comps.some(c => c.contains(b))) return;
-      if ((b.textContent || '').replace(/\u00a0/g, '').trim().length > 0) textBlocks++;
-    });
-    const pieces = comps.length + images + textBlocks;
-    return { pieces, comps: comps.length, images, textBlocks };
-  }
-
   // Move a row up (-1) or down (+1) among its sibling rows in .container.
   function moveRow(rowEl, dir) {
     const didWrite = tinyWrite(() => {
@@ -5463,129 +5792,6 @@ function addParagraphToRow(rowEl) {
   // place the cursor in the gap between rows (or pick above/below a row), choose
   // a colour, and a new empty row drops in as a sibling in .container.
 
-  function openInsertRowMenu(x, y, anchorRow, position, absolute) {
-    closeAnyMenu();
-    dbg('openInsertRowMenu. anchorRow=', !!anchorRow, 'position=', position);
-
-    const menu = document.createElement('div');
-    menu.id = 'bb-insertrow-menu';
-    menu.className = 'bb-ctx-menu';
-    const where = anchorRow ? `Insert row ${position}` : 'Insert row at cursor';
-    menu.innerHTML = `<div class="bb-ctx-title">${where}</div>`;
-
-    ROW_COLOURS.forEach(c => {
-      const btn = document.createElement('button');
-      btn.innerHTML = `<span class="bb-swatch bb-swatch-${c.cls || 'none'}"></span>${c.label === 'None (plain)' ? 'Empty row' : c.label + ' row'}`;
-      btn.addEventListener('click', () => {
-        insertRow(c.cls, anchorRow, position);
-        closeAnyMenu();
-      });
-      menu.appendChild(btn);
-    });
-
-    const compBtn = document.createElement('button');
-    compBtn.textContent = '▸ Insert component…';
-    compBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openInsertComponentMenu(x, y, anchorRow, position, absolute);
-    });
-    menu.appendChild(compBtn);
-
-    positionMenu(menu, x, y, absolute);
-  }
-
-  // Component library menu: grouped by category. Reuses the same anchor/position
-  // targeting as openInsertRowMenu so the component lands in the same spot the
-  // row-colour menu would have inserted an empty row.
-  function openInsertComponentMenu(x, y, anchorRow, position, absolute, siblingTarget, slotTarget) {
-    closeAnyMenu();
-    dbg('openInsertComponentMenu. anchorRow=', !!anchorRow, 'position=', position, 'siblingTarget=', !!siblingTarget);
-
-    const menu = document.createElement('div');
-    menu.id = 'bb-insertcomponent-menu';
-    menu.className = 'bb-ctx-menu';
-    menu.innerHTML = `<div class="bb-ctx-title">${slotTarget ? 'Insert component inside ' + escapeHtml(slotTarget.label) : siblingTarget ? 'Insert component after this' : 'Insert component'}</div>`;
-
-    let lastCategory = null;
-    INSERT_LIBRARY.forEach(entry => {
-      if (entry.category !== lastCategory) {
-        const sub = document.createElement('div');
-        sub.className = 'bb-ctx-sub';
-        sub.textContent = entry.category;
-        menu.appendChild(sub);
-        lastCategory = entry.category;
-      }
-      const btn = document.createElement('button');
-      btn.textContent = entry.label;
-      btn.addEventListener('click', () => {
-        if (slotTarget) insertComponentIntoSlot(entry, slotTarget);
-        else if (siblingTarget) insertComponentAfterElement(entry, siblingTarget);
-        else insertComponent(entry, anchorRow, position);
-        closeAnyMenu();
-      });
-      menu.appendChild(btn);
-    });
-
-    positionMenu(menu, x, y, absolute);
-  }
-
-  // Insert a library component as a new sibling row, using the same
-  // anchor-row / at-caret targeting logic as insertRow().
-  function insertComponent(entry, anchorRow, position) {
-    const html = entry.build();
-
-    const didWrite = tinyWrite((ed) => {
-      const tmp = tinyDoc.createElement('div');
-      tmp.innerHTML = html.trim();
-      const newRow = tmp.firstElementChild;
-      let insertedNode = null;
-
-      if (anchorRow && anchorRow.parentNode) {
-        if (position === 'before') anchorRow.parentNode.insertBefore(newRow, anchorRow);
-        else anchorRow.parentNode.insertBefore(newRow, anchorRow.nextSibling);
-      } else {
-        const container = ed.getBody().querySelector('.container') || ed.getBody();
-        let node = ed.selection.getNode();
-        while (node && node.parentElement && node.parentElement !== container &&
-               !(node.parentElement.getAttribute && node.parentElement.getAttribute('contenteditable') === 'true')) {
-          node = node.parentElement;
-        }
-        if (node && node.parentElement === container) {
-          container.insertBefore(newRow, node.nextSibling);
-        } else if (node && node.parentElement) {
-          // Caret is nested inside a card/column etc. — drop the unwrapped
-          // component right there instead of climbing out to the top-level row.
-          insertedNode = extractShellComponent(html);
-          node.parentElement.insertBefore(insertedNode, node.nextSibling);
-        } else {
-          container.appendChild(newRow);
-        }
-      }
-
-      try {
-        const editable = insertedNode
-          ? (insertedNode.querySelector('[contenteditable="true"]') || insertedNode)
-          : newRow.querySelector('.editable-row-content');
-        if (editable) {
-          const rng = tinyDoc.createRange();
-          rng.selectNodeContents(editable);
-          rng.collapse(true);
-          const s = tinyWin.getSelection();
-          s.removeAllRanges();
-          s.addRange(rng);
-        }
-      } catch (err) { dbg('caret place failed', err); }
-    }, 'insertComponent ' + entry.label + (anchorRow ? ' ' + position : ' at-caret'), { ungated: true });
-
-    if (didWrite) {
-      toast(`✓ ${entry.label} inserted`, 'success');
-      scheduleAudit();
-      return;
-    }
-    copyToClipboard(html);
-    toast(`✓ ${entry.label} copied — paste where you want it`, 'warn');
-  }
-
   // Extract just the actual component from a library shell's built row HTML
   // (drops the .row / deletion-guard / .editable-row-content wrapper), so it
   // can be dropped in as a sibling of an existing element rather than as a
@@ -5598,18 +5804,6 @@ function addParagraphToRow(rowEl) {
     return (editable && editable.firstElementChild) || newRow;
   }
 
-  // Insert a library component as the next sibling of targetEl, in whatever
-  // parent targetEl already lives in — so inserting after a card nested
-  // inside another card stays nested inside that card, not a new top row.
-  function insertComponentAfterElement(entry, targetEl) {
-    const html = entry.build();
-    const didWrite = tinyWrite(() => {
-      const component = extractShellComponent(html);
-      targetEl.parentNode.insertBefore(component, targetEl.nextSibling);
-    }, 'insertComponentAfterElement ' + entry.label, { ungated: true });
-    if (didWrite) { toast(`✓ ${entry.label} inserted after component`, 'success'); scheduleAudit(); refreshComponentList(); }
-    else toast('Editor API unavailable', 'warn');
-  }
 
   // ─── WRAP EXISTING COMPONENT IN A LIBRARY SHELL ─────────────────────────────
   // Builds a fresh shell (card, accordion, etc.), finds its innermost editable
@@ -5659,56 +5853,6 @@ function addParagraphToRow(rowEl) {
     positionMenu(menu, x, y);
   }
 
-  function insertRow(cls, anchorRow, position) {
-    const html = TPL.wrapRow('<p><br></p>', cls);
-
-    const didWrite = tinyWrite((ed) => {
-      const tmp = tinyDoc.createElement('div');
-      tmp.innerHTML = html.trim();
-      const newRow = tmp.firstElementChild;
-
-      if (anchorRow && anchorRow.parentNode) {
-        // Insert relative to the anchor row
-        if (position === 'before') anchorRow.parentNode.insertBefore(newRow, anchorRow);
-        else anchorRow.parentNode.insertBefore(newRow, anchorRow.nextSibling);
-      } else {
-        // Insert at the caret. Find the caret's top-level block within the
-        // editor body / container and insert the row as a sibling after it.
-        const container = ed.getBody().querySelector('.container') || ed.getBody();
-        let node = ed.selection.getNode();
-        // climb to a direct child of the container
-        while (node && node.parentElement && node.parentElement !== container) {
-          node = node.parentElement;
-        }
-        if (node && node.parentElement === container) {
-          container.insertBefore(newRow, node.nextSibling);
-        } else {
-          container.appendChild(newRow);
-        }
-      }
-
-      // place caret inside the new row's editable area
-      try {
-        const editable = newRow.querySelector('.editable-row-content');
-        if (editable) {
-          const rng = tinyDoc.createRange();
-          rng.selectNodeContents(editable);
-          rng.collapse(true);
-          const s = tinyWin.getSelection();
-          s.removeAllRanges();
-          s.addRange(rng);
-        }
-      } catch (err) { dbg('caret place failed', err); }
-    }, 'insertRow ' + (cls || 'empty') + (anchorRow ? ' ' + position : ' at-caret'), { ungated: true });
-
-    if (didWrite) {
-      toast(`✓ ${cls || 'Empty'} row inserted`, 'success');
-      scheduleAudit();
-      return;
-    }
-    copyToClipboard(html);
-    toast(`✓ ${cls || 'Empty'} row copied — paste where you want it`, 'warn');
-  }
 
   // Insert a PDF embed into a row's content. Prompts for the PDF URL, ensures
   // #toolbar=0, then offers aspect-ratio presets (default A4 portrait). The embed
@@ -6207,15 +6351,12 @@ function addParagraphToRow(rowEl) {
     return row;
   }
 
-  const CTX_COMP_SEL = '.accordion, .horizontal-tabs, .vertical-tabs-wrapper, .flip-cards, ' +
-                       '.text-carousel, .image-carousel, .reveal-table, .timeline';
-
   // Structural level for an element, or null. Mirrors the routing in onContextMenu.
   function parentLevelOf(a) {
     if (!a || a.nodeType !== 1 || !a.matches) return null;
     const compLabel = (el) => { try { return componentItemInfo(el).type || 'Component'; } catch { return 'Component'; } };
     if (a.matches('.card')) return { el: a, label: 'Card', open: (x, y, tgt) => openCardMenu(a, x, y, tgt) };
-    if (a.matches(CTX_COMP_SEL)) return { el: a, label: compLabel(a), open: (x, y, tgt) => openComponentMenu(a, tgt, x, y) };
+    if (a.matches(COMPONENT_SEL)) return { el: a, label: compLabel(a), open: (x, y, tgt) => openComponentMenu(a, tgt, x, y) };
     if (a.matches('.tab-content')) {
       const owner = a.closest('.vertical-tabs-wrapper') || (a.parentElement && a.parentElement.querySelector('.horizontal-tabs'));
       if (owner) return { el: owner, label: compLabel(owner), open: (x, y, tgt) => openComponentMenu(owner, tgt, x, y) };
@@ -6310,6 +6451,7 @@ function addParagraphToRow(rowEl) {
       const wrap = document.createElement('div');
       wrap.className = 'bb-ctx-level';
       wrap.dataset.title = lv.label;
+      wrap.__bbEl = lv.el;
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'bb-level-toggle';
@@ -6506,7 +6648,9 @@ function addParagraphToRow(rowEl) {
     if (_capture) { _capture.menu = menu; return; }
     const ctx = _pendingCtx; _pendingCtx = null;
     appendBrItems(menu);
+    if (ctx && ctx.n && tinyDoc) prependPlacementItems(menu, ctx);
     decorateMenu(menu, ctx, x, y);
+    if (ctx && ctx.n && tinyDoc) attachMenuPreviews(menu, ctx);
     // Small × button, top-right, as a backup way to dismiss the menu — the
     // outside-click listener sometimes fails to fire (e.g. on focus loss).
     if (!menu.querySelector('.bb-ctx-close')) {
@@ -6575,6 +6719,7 @@ function addParagraphToRow(rowEl) {
   // clicks outside every menu dismiss them. This removes the race where the click
   // that opens a submenu is the same click that would otherwise close it.
   function closeAnyMenu(e) {
+    hideOutlines();
     if (e && e.target && e.target.closest) {
       const insideMenu = BB_MENU_IDS.some(id => {
         const m = document.getElementById(id);
@@ -6611,7 +6756,6 @@ function addParagraphToRow(rowEl) {
     conv.textContent = '→ Convert to single accordion';
     conv.addEventListener('click', () => { revealToAccordion(revealEl); closeAnyMenu(); });
     menu.appendChild(conv);
-    appendInsertInsideButton(menu, () => contentSlotFor(revealEl, tgt, 'Click and Reveal'), x, y);
     positionMenu(menu, x, y);
   }
 
@@ -6749,12 +6893,8 @@ function addParagraphToRow(rowEl) {
     menu.appendChild(buildChipRow(
       CARD_VARIANTS.map(v => ({ value: v, label: v.charAt(0).toUpperCase() + v.slice(1), bg: v })),
       current, v => cardSetVariant(cardEl, v), 'round'));
-    const slotFn = () => {
-      const slot = firstEditable(cardEl.querySelector('.card-body'));
-      return slot ? { slot, afterEl: tgt ? directChildOf(slot, tgt) : null, label: 'this card' } : null;
-    };
-    appendQuickItems(menu, cardEl, x, y, slotFn);
-    appendInsertGroup(menu, cardEl, x, y, slotFn);
+    appendQuickItems(menu, cardEl);
+    appendInsertGroup(menu, cardEl, x, y);
     utilHead(menu, 'Icon and header', 'bb-ctx-sub');
     if (hasIcon) {
       const iconI = cardEl.querySelector('.icon-column i[class*="bi-"]');
@@ -7480,9 +7620,7 @@ function addParagraphToRow(rowEl) {
     if (clipHistory.length > HISTORY_MAX) clipHistory = clipHistory.slice(0, HISTORY_MAX);
     saveHistory();
     // Update badge / list if history tab open
-    if (document.querySelector('.bb-tab[data-tab="history"]')?.classList.contains('active')) {
-      refreshHistoryList();
-    }
+    if (activeTab() === 'add') refreshHistoryList();
   }
 
   // Listen for postMessage from block builder
@@ -7499,9 +7637,8 @@ function addParagraphToRow(rowEl) {
     const obs = new MutationObserver(() => {
       scheduleAudit();
       // Refresh component list if open
-      if (document.querySelector('.bb-tab[data-tab="components"]')?.classList.contains('active')) {
-        refreshComponentList();
-      }
+      if (activeTab() === 'tools') refreshComponentList();
+      if (activeTab() === 'edit') refreshEditPanel();
     });
     obs.observe(tinyDoc.body, { childList: true, subtree: true, characterData: true });
   }
@@ -7818,6 +7955,79 @@ function addParagraphToRow(rowEl) {
       #bb-modal .bb-modal-body { padding: 16px; overflow-y: auto; font-size: 14px; line-height: 1.5; color: #1c2024; }
       #bb-modal .bb-modal-body ul { margin: 0; }
       #bb-modal .bb-modal-body li { margin-bottom: 3px; }
+
+      /* 10.3.5 panel */
+      #bb-tk-undo { gap: 8px; align-items: center; justify-content: space-between; padding: 6px 10px; background: #e7f4ec; border-bottom: 1px solid #b7dcc6; font-size: 13px; }
+      .bb-btn-wide { display: block; width: 100%; margin: 0 0 8px; }
+      .bb-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 0 0 8px; }
+      .bb-grid .bb-btn { white-space: normal; min-height: 36px; }
+      .bb-add-cat { font-weight: 700; color: #002d72; font-size: 13px; margin: 10px 0 4px; }
+      #bb-tk-add { --bb-art: 40px; }   /* tile icon width: change here to resize */
+      .bb-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 6px; }
+      .bb-btn.bb-add-pick { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 60px; padding: 5px 2px; background: #fff; border: 2px solid #cdd5dc; color: #202122; font-size: 12px; white-space: normal; line-height: 1.2; }
+      .bb-add-pick svg { width: var(--bb-art); height: calc(var(--bb-art) * 2 / 3); color: #002d72; }
+      .bb-btn.bb-add-pick:hover { border-color: #002d72; background: #f1f5fb; color: #202122; }
+      .bb-has-styles::after { content: "\\25BE"; position: absolute; top: 2px; right: 5px; font-size: 11px; color: #586064; }
+      .bb-styles { display: flex; flex-wrap: wrap; gap: 6px; background: #fff6ef; border: 1px solid #b3541e; border-radius: 8px; padding: 8px; margin-bottom: 6px; }
+      .bb-styles-title { width: 100%; font-size: 12px; font-weight: 700; color: #8a3d12; }
+      .bb-btn.bb-add-style { border: 1px solid #b3541e; border-radius: 18px; background: #fff; color: #8a3d12; padding: 4px 12px; min-height: 32px; font-size: 12px; }
+      .bb-btn.bb-add-pick.is-picked, .bb-btn.bb-add-pick[aria-expanded="true"] { border-color: #b3541e; background: #fff6ef; }
+      .bb-btn.bb-add-style.is-picked { background: #b3541e; color: #fff; }
+      .bb-placing { background: #fff6ef; border: 1px solid #b3541e; border-radius: 6px; padding: 8px; margin: 8px 0; font-size: 13px; }
+      .bb-placing span { display: block; margin-bottom: 6px; }
+      #bb-tk-add-search { margin-bottom: 4px; }
+      .bb-comp-row { gap: 6px; }
+      .bb-comp-name { flex: 1; text-align: left; background: none; border-color: transparent; color: #202122; white-space: normal; }
+      .bb-comp-name:hover { background: #f1f5fb; }
+      .bb-edit-title { font-weight: 700; font-size: 15px; margin: 2px 0 8px; }
+      .bb-item-row { display: flex; gap: 4px; align-items: center; border: 1px solid #dee2e6; border-radius: 6px; padding: 4px 6px; margin-bottom: 4px; }
+      .bb-item-name { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+      .bb-item-row .bb-btn { padding: 4px 8px; }
+      .bb-btn:disabled { opacity: .4; cursor: default; }
+      .bb-btn-goto.bb-btn-del { color: #a4161a; border-color: #a4161a; }
+
+      /* Placement markers and hover outlines (drawn over the editor) */
+      #bb-mk-layer, #bb-ol-layer { position: fixed; left: 0; top: 0; width: 0; height: 0; z-index: 1850000; font-family: "Lato", sans-serif; }
+      #bb-ol-layer { z-index: 1860000; pointer-events: none; }
+      .bb-mk { position: fixed; height: 24px; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+      .bb-mk::before { content: ""; position: absolute; left: 0; right: 0; top: 11px; height: 2px; background: #b3541e; opacity: .35; }
+      .bb-mk button { position: relative; pointer-events: auto; border: 2px solid #b3541e; background: #fff; color: #8a3d12; border-radius: 14px; font: 700 12px "Lato", sans-serif; padding: 1px 10px; line-height: 18px; cursor: pointer; white-space: nowrap; }
+      .bb-mk-inside { justify-content: flex-start; }
+      .bb-mk-inside::before { opacity: .6; }
+      .bb-mk .bb-mk-inside-btn { width: 100%; height: 14px; padding: 0 0 0 4px; border: 0; border-radius: 0; background: transparent; text-align: left; line-height: 14px; }
+      .bb-mk-inside-btn span { visibility: hidden; display: inline-block; background: #b3541e; color: #fff; border-radius: 10px; padding: 0 8px; font-size: 11px; line-height: 18px; vertical-align: top; margin-top: -2px; }
+      .bb-mk.is-on .bb-mk-inside-btn span { visibility: visible; }
+      .bb-mk-row { z-index: 3; }
+      .bb-mk-v { width: 24px; }
+      .bb-mk-v::before { left: 11px; right: auto; top: 0; bottom: 0; width: 2px; height: auto; }
+      .bb-mk-v button { padding: 0; width: 24px; height: 24px; line-height: 20px; }
+      .bb-mk-inside.is-on { z-index: 2; }
+      .bb-mk.is-on::before { opacity: 1; height: 6px; top: 9px; }
+      .bb-mk-v.is-on::before { width: 6px; left: 9px; height: auto; top: 0; }
+      .bb-mk.is-on button:not(.bb-mk-inside-btn) { background: #b3541e; color: #fff; }
+      #bb-mk-ghost { position: fixed; z-index: 1855000; width: 340px; background: #fff6ef; border: 2px dashed #b3541e; border-radius: 8px; padding: 6px; pointer-events: none; font: 13px "Lato", sans-serif; color: #8a3d12; box-sizing: border-box; box-shadow: 0 8px 24px rgba(0,0,0,.2); }
+      #bb-mk-ghost iframe { display: block; width: 100%; height: 160px; border: 0; background: #fff; margin-top: 4px; }
+      .bb-ol { position: fixed; border: 3px solid #b3541e; background: rgba(179,84,30,.08); box-sizing: border-box; border-radius: 4px; }
+      .bb-ol-danger { border-color: #a4161a; background: rgba(164,22,26,.14); }
+      .bb-ol span, .bb-ol-line span { position: absolute; left: 0; top: 0; background: #8a3d12; color: #fff; font: 700 12px "Lato", sans-serif; padding: 2px 8px; white-space: nowrap; }
+      .bb-ol-danger span { background: #a4161a; }
+      .bb-ol-line { position: fixed; background: #b3541e; }
+
+      /* Change preview */
+      #bb-preview { position: fixed; inset: 0; z-index: 2150000; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; font-family: "Lato", sans-serif; }
+      #bb-preview .bb-pv-card { background: #fff; color: #1c2024; border-radius: 10px; width: min(1100px, 94vw); max-height: 90vh; display: flex; flex-direction: column; overflow: hidden; }
+      #bb-preview .bb-pv-head { background: #002d72; color: #fff; padding: 12px 16px; font-weight: 700; font-size: 16px; }
+      #bb-preview .bb-pv-body { padding: 14px 16px; overflow-y: auto; font-size: 14px; }
+      #bb-preview .bb-pv-note { font-size: 13px; margin-bottom: 4px; }
+      #bb-preview .bb-pv-block { border-top: 1px solid #e5e9f0; padding: 10px 0; }
+      #bb-preview .bb-pv-title { font-weight: 700; margin-bottom: 6px; }
+      #bb-preview .bb-pv-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      #bb-preview .bb-pv-label { font-size: 12px; font-weight: 700; margin-bottom: 3px; }
+      #bb-preview iframe { width: 100%; height: 220px; border: 1px solid #aab4bd; border-radius: 4px; background: #fff; }
+      #bb-preview .bb-pv-code { font-family: monospace; font-size: 12px; max-height: 200px; overflow: auto; overflow-wrap: anywhere; }
+      #bb-preview .bb-pv-del { background: #f8d7da; color: #58151c; }
+      #bb-preview .bb-pv-add { background: #d1e7dd; color: #0a3622; }
+      #bb-preview .bb-pv-actions { padding: 12px 16px; border-top: 1px solid #e5e9f0; display: flex; gap: 8px; }
 
       /* Fix preview checklist */
       .bb-fix-sec-h { font-weight: 700; color: #198754; margin: 4px 0 6px; }
@@ -8371,7 +8581,23 @@ function addParagraphToRow(rowEl) {
     const ed = getTinyEditor();
     if (!ed) { toast('Editor not found', 'error'); return; }
     if (!rules.length) { toast('No rules ticked', 'warn'); return; }
-    takeSnapshot('pre-rules');
+    const before = ed.getBody();
+    const copy = copyBody(before);
+    const notes = rules.map(r => {
+      const res = runRule(r, copy, false);
+      const name = r.name || ruleSummary(r);
+      return res.error ? `${name}: ${res.error}` : `${name}: ${res.count} change(s)${res.skipped ? `, ${res.skipped} skipped` : ''}`;
+    });
+    showChangePreview({
+      title: 'Preview: run replace rules',
+      before, after: copy, notes,
+      confirmLabel: 'Run rules',
+      onConfirm: () => applyRules(rules)
+    });
+  }
+
+  function applyRules(rules) {
+    if (!takeSnapshot('change')) { toast('Could not save a safety snapshot, nothing applied', 'error'); return; }
     let total = 0, skipped = 0; const errs = [];
     const ok = tinyWrite((_ed, body) => {
       rules.forEach(r => {
@@ -8422,72 +8648,6 @@ function addParagraphToRow(rowEl) {
       saveRules(loadRules().concat(good));
       modal.remove(); refreshRulesList();
       toast(`✓ Imported ${good.length} of ${arr.length} rule(s)`, 'success');
-    });
-  }
-
-  // ─── FIND & REPLACE (moved here from the old Audit Toolkit edit-mode
-  // branch — this is a write action, so it belongs here, not in a
-  // view-mode-only script. Undo goes through the existing Snapshots
-  // mechanism rather than a second, bespoke undo stack.) ─────────────────
-  function openFindReplacePanel() {
-    const ed = getTinyEditor();
-    if (!ed) { toast('Editor not found', 'error'); return; }
-
-    showModal('Find & replace', `
-      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">
-        <input type="text" id="bb-fr-find" placeholder="Find…" class="bb-fr-input">
-        <input type="text" id="bb-fr-replace" placeholder="Replace with…" class="bb-fr-input">
-        <label style="font-size:12px;"><input type="checkbox" id="bb-fr-case"> Match case</label>
-      </div>
-      <button id="bb-fr-search" class="bb-btn bb-btn-goto">Search</button>
-      <div id="bb-fr-results" style="margin-top:8px;"></div>
-      <div class="bb-fix-actions"><button id="bb-fr-apply" class="bb-btn bb-btn-img" disabled>Replace ticked</button> <button id="bb-fr-close" class="bb-btn bb-btn-goto">Close</button></div>
-    `);
-    const modal = document.getElementById('bb-modal');
-    if (!modal) return;
-    const findEl = modal.querySelector('#bb-fr-find');
-    const replEl = modal.querySelector('#bb-fr-replace');
-    const caseEl = modal.querySelector('#bb-fr-case');
-    const resultsEl = modal.querySelector('#bb-fr-results');
-    const applyBtn = modal.querySelector('#bb-fr-apply');
-    let matches = [];
-
-    function search() {
-      const term = findEl.value;
-      matches = [];
-      resultsEl.innerHTML = '';
-      applyBtn.disabled = true;
-      if (!term) return;
-      const body = ed.getBody();
-      const walker = tinyDoc.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-      let node;
-      const flags = caseEl.checked ? 'g' : 'gi';
-      const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(esc, flags);
-      while ((node = walker.nextNode())) {
-        if (re.test(node.nodeValue)) matches.push(node);
-      }
-      resultsEl.innerHTML = matches.length
-        ? `${matches.length} match(es) found across the editor.`
-        : '<span style="color:#888;">No matches.</span>';
-      applyBtn.disabled = !matches.length;
-    }
-
-    modal.querySelector('#bb-fr-search').addEventListener('click', search);
-    modal.querySelector('#bb-fr-close').addEventListener('click', () => modal.remove());
-    applyBtn.addEventListener('click', () => {
-      const term = findEl.value, repl = replEl.value;
-      if (!term || !matches.length) return;
-      takeSnapshot('pre-replace');
-      const flags = caseEl.checked ? 'g' : 'gi';
-      const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(esc, flags);
-      const didWrite = tinyWrite(() => {
-        matches.forEach(n => { if (n.parentNode) n.nodeValue = n.nodeValue.replace(re, repl); });
-      }, 'find and replace', { ungated: true });
-      modal.remove();
-      if (didWrite) { toast(`✓ Replaced in ${matches.length} location(s) — snapshot saved, use Snapshots to undo`, 'success'); scheduleAudit(); refreshComponentList(); }
-      else toast('Editor API unavailable — could not apply', 'error');
     });
   }
 
@@ -9739,6 +9899,7 @@ function addParagraphToRow(rowEl) {
     buildPanel();
     attachIconSwapListener();
     attachMutationObserver();
+    attachEditorListeners();
     checkAuditHandoff();
 
     // Auto-snapshot the editor's opening state once it's available, and show the
@@ -9757,6 +9918,7 @@ function addParagraphToRow(rowEl) {
         // Editor was replaced — re-attach listeners
         attachIconSwapListener();
         attachMutationObserver();
+        attachEditorListeners();
         refreshComponentList();
         scheduleAudit();
         // first time the editor becomes available (if it wasn't at startup),
