@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.11
+// @version      10.3.12
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -3310,6 +3310,7 @@
       const base = level ? level.__bbEl : ctx.n;
       const text = btn.textContent.trim();
       const cell = !level && ctx.n.closest('td, th');
+      if (btn.__bbEdge) { showEdgeLine(screenRect(btn.__bbEdge.el), btn.__bbEdge.edge, 'New row here'); return; }
       if (cell && /(row (above|below)|column (left|right))/i.test(text)) {
         const table = screenRect(cell.closest('table')), c = screenRect(cell);
         if (/row above/i.test(text)) showEdgeLine({ left: table.left, right: table.right, top: c.top }, 'top', 'New row here');
@@ -5511,6 +5512,11 @@
       ROW_COLOURS.map(c => ({ value: c.cls, label: c.label.replace(' (plain)', ''), bg: c.cls || 'none' })),
       current, v => applyRowColour(rowEl, v), 'sq'));
 
+    [['before', '↑ Insert row above', 'top'], ['after', '↓ Insert row below', 'bottom']].forEach(([pos, label, edge]) => {
+      const btn = utilBtn(menu, label, () => insertRow(rowEl, pos), `Adds an empty row ${pos} this one`);
+      btn.__bbEdge = { el: rowEl, edge };
+    });
+
       // Split this row in two at the clicked point.
     const splitBtn = document.createElement('button');
     splitBtn.textContent = '✂ Split row here';
@@ -5904,6 +5910,23 @@ function splitRowAt(rowEl, tgt) {
   }, 'split row', { ungated: true });
 
   if (didWrite) { toast('✓ Row split into two', 'success'); scheduleAudit(); refreshComponentList(); }
+  else toast('Editor API unavailable', 'warn');
+}
+
+// Add an empty row above or below `anchorRow` and put the cursor in it.
+function insertRow(anchorRow, position) {
+  const didWrite = tinyWrite((ed) => {
+    const tmp = tinyDoc.createElement('div');
+    tmp.innerHTML = TPL.wrapRow('<p><br></p>');
+    const newRow = tmp.firstElementChild;
+    anchorRow.parentNode.insertBefore(newRow, position === 'before' ? anchorRow : anchorRow.nextSibling);
+    ed.focus();
+    const rng = tinyDoc.createRange();
+    rng.setStart(newRow.querySelector('.editable-row-content p'), 0); rng.collapse(true);
+    const s = tinyWin.getSelection();
+    s.removeAllRanges(); s.addRange(rng);
+  }, 'insert row ' + position, { ungated: true });
+  if (didWrite) { toast('✓ Empty row added', 'success'); scheduleAudit(); refreshComponentList(); }
   else toast('Editor API unavailable', 'warn');
 }
 
@@ -6495,7 +6518,7 @@ function addParagraphToRow(rowEl) {
     [/timeline/, 'timeline'],
     [/interactive|quiz|h5p|hotspot/, 'interactive'],
     [/accordion|tabs|carousel|flip|component|item|reveal/, 'layers'],
-    [/table|cell|column/, 'table'],
+    [/table|cell|column|structure/, 'table'],
     [/pdf|file/, 'file'],
     [/image|figure|alt text/, 'image'],
     [/link|url|tracking/, 'link'],
@@ -6832,6 +6855,23 @@ function addParagraphToRow(rowEl) {
     modal.querySelector('#bb-set-close').addEventListener('click', () => modal.remove());
   }
 
+  // Move one named group to the top of a finished menu (pop-out or flat style).
+  function liftGroup(menu, title) {
+    const kids = Array.from(menu.children);
+    const head = kids.find(n => n.matches('.bb-fly') ? n.querySelector('.bb-fly-label').textContent === title
+      : n.matches('.bb-ctx-sub') && n.textContent.trim() === title);
+    if (!head) return;
+    const group = [head];
+    if (head.matches('.bb-ctx-sub')) {
+      for (let n = head.nextElementSibling; n && n.matches('button:not(.bb-danger)'); n = n.nextElementSibling) group.push(n);
+      const line = document.createElement('div');
+      line.className = 'bb-ctx-div';
+      group.push(line);
+    }
+    const top = kids.find(n => !n.matches('.bb-crumbs, .bb-ctx-title'));
+    if (top && top !== head) group.forEach(n => menu.insertBefore(n, top));
+  }
+
   // ─── SHARED MENU HELPERS ────────────────────────────────────────────────────
   function positionMenu(menu, x, y, absolute) {
     // Capture mode: a parent level's menu is being built for merging, not shown.
@@ -6840,6 +6880,7 @@ function addParagraphToRow(rowEl) {
     appendBrItems(menu);
     if (ctx && ctx.n && tinyDoc) prependPlacementItems(menu, ctx);
     decorateMenu(menu, ctx, x, y);
+    if (menu.id === 'bb-table-menu') liftGroup(menu, 'Structure');
     if (ctx && ctx.n && tinyDoc) attachMenuPreviews(menu, ctx);
     // Small × button, top-right, as a backup way to dismiss the menu — the
     // outside-click listener sometimes fails to fire (e.g. on focus loss).
