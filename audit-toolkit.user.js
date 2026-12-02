@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.5
+// @version      5.0.6
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -396,6 +396,7 @@
             </div>
             <button class="rcpi-locate-btn" ${is.el ? '' : 'disabled'}>Locate</button>`;
           if (is.el) row.querySelector('.rcpi-locate-btn').addEventListener('click', () => locate(is.el, is.title, is.severity));
+          addCommentButton(row, is.el, is.how ? `${is.title}. ${is.how}` : is.title);
           listEl.appendChild(row);
         });
       });
@@ -492,6 +493,7 @@
             </div>
             <button class="rcpi-locate-btn" ${els.length ? '' : 'disabled'}>Locate</button>`;
           if (els.length) row.querySelector('.rcpi-locate-btn').addEventListener('click', () => locate(els[0], r.reason || label, cls));
+          addCommentButton(row, els[0], `${label}: ${r.url}${r.reason ? ' (' + r.reason + ')' : ''}`);
           listEl.appendChild(row);
         });
       });
@@ -963,8 +965,46 @@
     shell.setBadge(n ? `<span class="rcpi-badge err">${n}</span>` : '');
   }
 
+  // ─── BLOCK COMMENTS ─────────────────────────────────────────────────
+  let comments = null;
+  function startComments() {
+    if (comments) comments.destroy();
+    comments = null;
+    if (!S.createBlockComments) return;
+    comments = S.createBlockComments({
+      uiDoc: uiMountDoc,
+      getDoc: () => document,
+      getPage: () => {
+        const url = S.getBrightspaceUrl();
+        const key = S.topicKeyFromViewUrl(url);
+        if (!key) return null;
+        const h1 = document.querySelector('h1');
+        return { key, url, title: ((h1 && h1.textContent) || document.title || '').replace(/\s+/g, ' ').trim() };
+      },
+      canHover: true,
+      locate: (el, label) => locate(el, label, 'warn'),
+      reveal: () => {
+        if (!shell) return;
+        shell.setMinimized(false);
+        const tab = uiMountDoc.querySelector('#rcpi-audit-panel .rcpi-shell-tab[data-tab="comments"]');
+        if (tab) tab.click();
+      },
+    });
+  }
+  function addCommentButton(row, el, text) {
+    if (!comments) return;
+    const b = uiMountDoc.createElement('button');
+    b.type = 'button';
+    b.className = 'rcpi-locate-btn';
+    b.textContent = '+ Comment';
+    b.addEventListener('click', () => comments.addFor(el, text));
+    row.appendChild(b);
+  }
+
   function mount() {
+    if (comments) { comments.destroy(); comments = null; }
     if (isExcludedPage()) { removePanel(); return; }
+    startComments();
     injectAuditCss(uiMountDoc);
     // Results belong to the page they came from.
     a11yResult = null;
@@ -976,6 +1016,7 @@
       { id: 'citations', label: 'Citations', render: renderCitationsTab },
       { id: 'copyright', label: 'Copyright & H5P', render: renderCopyrightTab },
       { id: 'locate', label: '📍 Locate', render: renderLocateTab },
+      ...(comments ? [{ id: 'comments', label: '💬', render: el => comments.mount(el) }] : []),
       { id: 'settings', label: 'Settings', render: renderSettingsTab },
       ...S.CUSTOM_AUDIT_TABS, // expansion point — see shared core registerAuditTab()
     ];
@@ -1017,6 +1058,7 @@
     // (own class names to avoid any risk of colliding with bb- classes if
     // both scripts are ever present in the same top document).
     s.textContent = `
+      #rcpi-audit-panel .rcpi-shell-tabs { flex-wrap: wrap; }
       .rcpi-tab-toolbar { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
       .rcpi-btn {
         padding: 3px 8px; border-radius: 4px; border: 1px solid;

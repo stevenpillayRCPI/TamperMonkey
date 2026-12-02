@@ -1,6 +1,6 @@
 /* =====================================================================
  * RCPI Toolkit — Shared Core
- * Version: 1.0.1
+ * Version: 1.0.2
  * ---------------------------------------------------------------------
  * Canonical detection rules + generic helpers used by BOTH the Block
  * Builder Edit Toolkit (edit mode) and the Brightspace Audit Toolkit
@@ -11,7 +11,7 @@
  *
  * Design contract:
  *   - This module NEVER writes to page/editor content. It only detects,
- *     collects, probes, and provides UI scaffolding. All mutation lives
+ *     collects, probes, stores comments, and provides UI scaffolding. All mutation lives
  *     in the Edit Toolkit.
  *   - Detection functions take a `body`/`root` element or arrays of
  *     elements — never a TinyMCE editor — so the Audit Toolkit (which has
@@ -1392,9 +1392,392 @@
     doc.head.appendChild(s);
   }
 
+  // ─── BLOCK COMMENTS ───────────────────────────────────────────────────
+  // Comments attached to a row or block, grouped into audit sittings and kept
+  // in localStorage (shared by both toolkits on this origin). Highlights are
+  // overlays: nothing is added to, or changed on, the commented element.
+  const COMMENTS_KEY = 'rcpi-comments-v1';
+  const BLOCK_SEL = '.accordion,figure,table,blockquote,ul,ol,p,h1,h2,h3,h4,h5,h6,.card,img,iframe';
+  const OUTER_SEL = '.accordion,figure,table';
+
+  function cmNorm(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+  function cmId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+  function cmBlockFor(el) {
+    if (!el || !el.closest) return null;
+    return el.closest(OUTER_SEL) || el.closest(BLOCK_SEL);
+  }
+  function cmFile(el) {
+    const m = el.matches('img,iframe') ? el : el.querySelector('img,iframe');
+    const u = m ? (m.getAttribute('src') || '') : '';
+    return u.split(/[?#]/)[0].split('/').filter(Boolean).pop() || '';
+  }
+  function cmSelector(el, type) {
+    if (type === 'row') return '.row';
+    if (el.classList.contains('accordion')) return '.accordion';
+    if (el.classList.contains('card') && el.tagName === 'DIV') return '.card';
+    return el.tagName.toLowerCase();
+  }
+  function describeBlock(el, type) {
+    const sel = cmSelector(el, type);
+    const text = cmNorm(el.textContent).slice(0, 300);
+    const names = { '.row': 'Row', '.accordion': 'Accordion', '.card': 'Card', p: 'Paragraph', ul: 'List', ol: 'List', figure: 'Figure', table: 'Table', img: 'Image', iframe: 'Embed', blockquote: 'Quote' };
+    const name = names[sel] || (/^h\d$/.test(sel) ? 'Heading' : 'Block');
+    const file = cmFile(el);
+    const hint = text.slice(0, 40) || file;
+    return { type, sel, text, file, index: cmAll(el.ownerDocument, sel).indexOf(el), label: hint ? `${name}: ${hint}` : name };
+  }
+  function cmSimilar(a, b) {
+    const x = new Set(a.toLowerCase().split(' ')), y = new Set(b.toLowerCase().split(' '));
+    let n = 0; x.forEach(w => { if (y.has(w)) n++; });
+    return (2 * n) / (x.size + y.size);
+  }
+  // Page elements only: never the toolkits' own panels or overlays.
+  function cmAll(doc, sel) {
+    return [...doc.body.querySelectorAll(sel)].filter(el => !el.closest('[data-rcpi-comment-ui],[id^="rcpi-audit"]'));
+  }
+  // Content first, position second. Returns null when nothing is close enough.
+  function findBlock(doc, a) {
+    if (!a || !doc || !doc.body) return null;
+    const all = cmAll(doc, a.sel);
+    const near = list => list.sort((p, q) => Math.abs(all.indexOf(p) - a.index) - Math.abs(all.indexOf(q) - a.index))[0] || null;
+    if (a.text) {
+      const exact = all.filter(el => cmNorm(el.textContent).slice(0, 300) === a.text);
+      if (exact.length) return near(exact);
+      let best = null, score = 0.5;
+      all.forEach((el, i) => {
+        const t = cmNorm(el.textContent).slice(0, 300);
+        if (!t) return;
+        const s = cmSimilar(a.text, t) - Math.min(Math.abs(i - a.index), 20) * 0.002;
+        if (s > score) { score = s; best = el; }
+      });
+      if (best) return best;
+    }
+    if (a.file) return near(all.filter(el => cmFile(el) === a.file));
+    return a.text ? null : (all[a.index] && !cmNorm(all[a.index].textContent) ? all[a.index] : null);
+  }
+
+  function loadComments() {
+    try {
+      const d = JSON.parse(localStorage.getItem(COMMENTS_KEY) || 'null');
+      if (d && Array.isArray(d.sittings)) { d.active = d.active || {}; return d; }
+    } catch (e) {}
+    return { sittings: [], active: {} };
+  }
+  function saveComments(d) {
+    try { localStorage.setItem(COMMENTS_KEY, JSON.stringify(d)); return true; } catch (e) { return false; }
+  }
+  function activeSitting(d, ou) {
+    return d.sittings.find(s => s.id === d.active[ou] && s.ou === ou) || d.sittings.filter(s => s.ou === ou).pop() || null;
+  }
+  function newSitting(d, ou) {
+    const day = new Date().toLocaleDateString('en-IE', { day: 'numeric', month: 'short', year: 'numeric' });
+    const n = d.sittings.filter(s => s.ou === ou && s.name.startsWith(day)).length;
+    const s = { id: cmId(), ou, name: n ? `${day} (${n + 1})` : day, created: Date.now(), comments: [] };
+    d.sittings.push(s); d.active[ou] = s.id;
+    return s;
+  }
+  // Adds a sitting from a backup file; where both sides hold a comment, the newer wins.
+  function mergeSitting(d, inc) {
+    if (!inc || !inc.id || !inc.ou || !Array.isArray(inc.comments)) throw new Error('Not a comments backup file');
+    const comments = inc.comments.filter(c => c && c.id && c.page && typeof c.text === 'string');
+    let s = d.sittings.find(x => x.id === inc.id);
+    if (!s) { s = { id: String(inc.id), ou: String(inc.ou), name: String(inc.name || 'Imported'), created: inc.created || Date.now(), comments: [] }; d.sittings.push(s); }
+    comments.forEach(c => {
+      const i = s.comments.findIndex(x => x.id === c.id);
+      if (i < 0) s.comments.push(c); else if ((c.updated || 0) > (s.comments[i].updated || 0)) s.comments[i] = c;
+    });
+    d.active[s.ou] = s.id;
+    return s;
+  }
+  function commentsWordHtml(s) {
+    const pages = [];
+    s.comments.forEach(c => { if (!pages.includes(c.page)) pages.push(c.page); });
+    let n = 0;
+    const body = pages.map(p => {
+      const list = s.comments.filter(c => c.page === p);
+      const rows = list.map(c => `<tr><td>${++n}</td><td>${escapeHtml(c.anchor ? c.anchor.label : 'Whole page')}</td><td>${escapeHtml(c.text).replace(/\n/g, '<br>')}</td><td>${c.resolved ? 'Resolved' : 'Open'}</td></tr>`).join('');
+      return `<h2>${escapeHtml(list[0].pageTitle || p)}</h2><p><a href="${escapeHtml(list[0].url || '')}">${escapeHtml(list[0].url || '')}</a></p><table border="1" cellpadding="4" style="border-collapse:collapse;width:100%"><tr><th>#</th><th>Block</th><th>Comment</th><th>Status</th></tr>${rows}</table>`;
+    }).join('');
+    return `<html><head><meta charset="utf-8"></head><body style="font-family:Calibri,sans-serif"><h1>Audit comments: ${escapeHtml(s.name)}</h1>${body}</body></html>`;
+  }
+
+  // opts: uiDoc, getDoc() content document, getPage() {key,title,url} or null,
+  // canHover (add by hovering), frame() editor iframe rect when the overlay sits
+  // outside the content document, locate(el, label), reveal() show the panel.
+  function createBlockComments(opts) {
+    const ui = opts.uiDoc || document;
+    let host = null, draft = null, shown = '', hoverDoc = null, hoverEl = null, flashId = null;
+    const found = new Map();
+    const layers = {};
+    const say = opts.say || (m => toast(m, ui));
+
+    function context() {
+      const page = opts.getPage();
+      if (!page || !page.key) return null;
+      const d = loadComments(), ou = page.key.split('-')[0];
+      return { page, ou, d, s: activeSitting(d, ou) };
+    }
+    function change(fn) {
+      const c = context();
+      if (!c) return;
+      fn(c);
+      if (!saveComments(c.d)) say('Could not save: browser storage is full or blocked');
+      found.clear(); render(); draw();
+    }
+    function add(c, anchor, text) {
+      const s = c.s || newSitting(c.d, c.ou);
+      c.d.active[c.ou] = s.id;
+      s.comments.push({ id: cmId(), page: c.page.key, pageTitle: c.page.title, url: c.page.url, anchor, text, resolved: false, created: Date.now(), updated: Date.now() });
+    }
+    function addFor(el, text) {
+      if (!context()) { say('Comments work on topic and unit pages only'); return; }
+      const b = el && (cmBlockFor(el) || el.closest('.row'));
+      change(c => add(c, b ? describeBlock(b, b.matches('.row') ? 'row' : 'block') : null, text));
+      say('Added to comments');
+    }
+    function startDraft(anchor) {
+      const c = context();
+      if (!c) return;
+      draft = { anchor, id: null, text: '', page: c.page.key };
+      if (opts.reveal) opts.reveal();
+      render();
+      const t = host && host.querySelector('textarea');
+      if (t) t.focus();
+    }
+
+    function make(doc, tag, css, text) {
+      const e = doc.createElement(tag);
+      if (css) e.style.cssText = css;
+      if (text != null) e.textContent = text;
+      return e;
+    }
+    const BTN = 'padding:4px 9px;border-radius:4px;border:1px solid #cdd5dc;background:#fff;color:#1b2733;font:600 12px/1.3 Lato,sans-serif;cursor:pointer;';
+    const BTN_MAIN = BTN + 'background:#002d72;border-color:#002d72;color:#fff;';
+    function button(label, fn, main, doc) {
+      const b = make(doc || ui, 'button', main ? BTN_MAIN : BTN, label);
+      b.type = 'button';
+      b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); fn(); });
+      return b;
+    }
+    function row(parent, ...kids) {
+      const r = make(ui, 'div', 'display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;');
+      r.append(...kids); parent.appendChild(r);
+      return r;
+    }
+    function editor(parent) {
+      const t = make(ui, 'textarea', 'width:100%;box-sizing:border-box;min-height:64px;font:13px Lato,sans-serif;padding:6px;border:1px solid #6e7477;border-radius:4px;');
+      t.setAttribute('aria-label', 'Comment');
+      t.value = draft.text;
+      t.addEventListener('input', () => { draft.text = t.value; });
+      parent.appendChild(t);
+      row(parent, button('Save', () => {
+        const text = draft.text.trim();
+        if (!text) return;
+        const d = draft; draft = null;
+        change(c => {
+          if (!d.id) { add(c, d.anchor, text); return; }
+          const x = c.s && c.s.comments.find(k => k.id === d.id);
+          if (x) { x.text = text; x.updated = Date.now(); }
+        });
+      }, true), button('Cancel', () => { draft = null; render(); }));
+    }
+
+    function numbered(s) { return s ? s.comments.map((c, i) => Object.assign({ n: i + 1 }, c)) : []; }
+    function render() {
+      if (!host) return;
+      host.textContent = '';
+      const c = context();
+      if (!c) { host.appendChild(make(ui, 'p', 'font-size:12px;color:#494c4e;', 'Comments work on topic and unit pages only.')); return; }
+      const mine = c.d.sittings.filter(s => s.ou === c.ou);
+      const pick = make(ui, 'select', 'flex:1;min-width:0;padding:4px;font:13px Lato,sans-serif;');
+      pick.setAttribute('aria-label', 'Audit sitting');
+      if (!mine.length) pick.appendChild(new Option('No comments yet', ''));
+      mine.forEach(s => pick.appendChild(new Option(`${s.name} (${s.comments.filter(k => !k.resolved).length} open)`, s.id, false, !!c.s && s.id === c.s.id)));
+      pick.addEventListener('change', () => { draft = null; change(x => { x.d.active[x.ou] = pick.value; }); });
+      row(host, pick, button('New sitting', () => { draft = null; change(x => { newSitting(x.d, x.ou); }); }));
+      if (c.s) row(host, button('Delete sitting', () => {
+        if (!ui.defaultView.confirm(`Delete the sitting "${c.s.name}" and its ${c.s.comments.length} comment(s)?`)) return;
+        draft = null;
+        change(x => { x.d.sittings = x.d.sittings.filter(s => s.id !== c.s.id); });
+      }));
+      row(host, button('+ Page comment', () => startDraft(null), true),
+        button('Export Word', () => exportFile('doc')), button('Export backup', () => exportFile('json')), button('Import', importFile));
+      if (opts.canHover) host.appendChild(make(ui, 'p', 'font-size:12px;color:#494c4e;margin:4px 0;', 'Hover over the page to comment on a block or row.'));
+      if (draft && !draft.id) {
+        const box = make(ui, 'div', 'border:2px solid #002d72;border-radius:6px;padding:8px;margin:8px 0;');
+        box.appendChild(make(ui, 'div', 'font-size:12px;font-weight:700;margin-bottom:4px;', draft.anchor ? draft.anchor.label : 'Whole page'));
+        editor(box); host.appendChild(box);
+      }
+      const all = numbered(c.s);
+      const doc = opts.getDoc();
+      const here = all.filter(k => k.page === c.page.key);
+      const other = all.filter(k => k.page !== c.page.key);
+      const card = (k, local) => {
+        const box = make(ui, 'div', `border:1px solid #cdd5dc;border-radius:6px;padding:8px;margin:8px 0;background:${k.resolved ? '#f1f3f5' : '#fff'};`);
+        box.dataset.comment = k.id;
+        const el = local && k.anchor ? findBlock(doc, k.anchor) : null;
+        const head = make(ui, 'div', 'font-size:12px;font-weight:700;', `#${k.n} ${k.anchor ? k.anchor.label : 'Whole page'}${k.resolved ? ' (resolved)' : ''}`);
+        box.appendChild(head);
+        if (local && k.anchor && !el) box.appendChild(make(ui, 'div', 'font-size:12px;color:#a4161a;', 'Unanchored: this block has changed or gone.'));
+        if (draft && draft.id === k.id) { editor(box); host.appendChild(box); return; }
+        box.appendChild(make(ui, 'div', 'font-size:13px;white-space:pre-wrap;word-break:break-word;margin-top:4px;', k.text));
+        const acts = [];
+        if (el) acts.push(button('Show', () => {
+          flashId = k.id; setTimeout(() => { flashId = null; }, 2500);
+          const now = findBlock(opts.getDoc(), k.anchor);
+          if (now) { if (opts.locate) opts.locate(now, `Comment ${k.n}`); else now.scrollIntoView({ block: 'center' }); }
+        }));
+        if (!local && /^https:\/\/brightspace\.rcpi\.ie\//.test(k.url || '')) acts.push(button('Open page', () => window.open(k.url, '_blank')));
+        const edit = fn => change(x => { const t = x.s.comments.find(q => q.id === k.id); if (t) fn(t, x.s); });
+        acts.push(button('Edit', () => { draft = { id: k.id, text: k.text, page: c.page.key }; render(); }),
+          button(k.resolved ? 'Reopen' : 'Resolve', () => edit(t => { t.resolved = !t.resolved; t.updated = Date.now(); })),
+          button('Delete', () => { if (ui.defaultView.confirm('Delete this comment?')) edit((t, s) => { s.comments.splice(s.comments.indexOf(t), 1); }); }));
+        row(box, ...acts); host.appendChild(box);
+      };
+      const heading = t => host.appendChild(make(ui, 'div', 'font-weight:700;color:#002d72;margin-top:10px;', t));
+      heading(`This page (${here.length})`);
+      here.forEach(k => card(k, true));
+      const pages = [...new Set(other.map(k => k.page))];
+      pages.forEach(p => { const list = other.filter(k => k.page === p); heading(list[0].pageTitle || p); list.forEach(k => card(k, false)); });
+    }
+
+    function download(name, type, content) {
+      const url = URL.createObjectURL(new Blob([content], { type }));
+      const a = ui.createElement('a');
+      a.href = url; a.download = name; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+    function exportFile(kind) {
+      const c = context();
+      if (!c || !c.s || !c.s.comments.length) { say('No comments to export'); return; }
+      const base = `audit-comments-${c.ou}-${c.s.name.replace(/[^\w]+/g, '-')}`;
+      if (kind === 'doc') download(base + '.doc', 'application/msword', '﻿' + commentsWordHtml(c.s));
+      else download(base + '.json', 'application/json', JSON.stringify({ format: 'rcpi-comments', sitting: c.s }, null, 1));
+    }
+    function importFile() {
+      const i = ui.createElement('input');
+      i.type = 'file'; i.accept = '.json,application/json';
+      i.addEventListener('change', async () => {
+        try {
+          const data = JSON.parse(await i.files[0].text());
+          if (data.format !== 'rcpi-comments') throw new Error('Not a comments backup file');
+          const c = context(); let s;
+          change(x => { s = mergeSitting(x.d, data.sitting); });
+          say(c && s.ou !== c.ou ? `Imported into course ${s.ou}, not this one` : 'Comments imported');
+        } catch (e) { say('Import failed: ' + e.message); }
+      });
+      i.click();
+    }
+
+    function layer(doc, id, css) {
+      let l = layers[id];
+      if (!l || !l.isConnected || l.ownerDocument !== doc) {
+        if (l) l.remove();
+        l = layers[id] = make(doc, 'div', css);
+        l.setAttribute('data-rcpi-comment-ui', '');
+        doc.documentElement.appendChild(l);
+      }
+      return l;
+    }
+    // Overlay position: page coordinates inside the content document, or viewport
+    // coordinates clipped to the editor frame when drawn outside it.
+    function place(el) {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      if (!opts.frame) { const w = el.ownerDocument.defaultView; return { left: r.left + w.scrollX, top: r.top + w.scrollY, width: r.width, height: r.height }; }
+      const f = opts.frame();
+      if (!f) return null;
+      const left = Math.max(f.left, f.left + r.left), top = Math.max(f.top, f.top + r.top);
+      const width = Math.min(f.right, f.left + r.right) - left, height = Math.min(f.bottom, f.top + r.bottom) - top;
+      return width > 0 && height > 0 ? { left, top, width, height } : null;
+    }
+    const overlayDoc = doc => opts.frame ? ui : doc;
+    function draw() {
+      const c = context(), doc = opts.getDoc();
+      if (!doc || !doc.body) return;
+      const od = overlayDoc(doc);
+      const l = layer(od, 'marks', `position:${opts.frame ? 'fixed' : 'absolute'};left:0;top:0;width:0;height:0;z-index:1840000;`);
+      const open = c ? numbered(c.s).filter(k => k.page === c.page.key && k.anchor && !k.resolved) : [];
+      const groups = new Map();
+      open.forEach(k => {
+        let el = found.get(k.id);
+        if (el === undefined || (el && !el.isConnected)) { el = findBlock(doc, k.anchor); found.set(k.id, el); }
+        if (el) groups.set(el, (groups.get(el) || []).concat(k));
+      });
+      const marks = [];
+      groups.forEach((list, el) => { const p = place(el); if (p) marks.push({ p, list }); });
+      const sig = JSON.stringify(marks.map(m => [m.p, m.list.map(k => [k.n, k.id === flashId])]));
+      if (l.dataset.sig === sig) return;
+      l.dataset.sig = sig;
+      l.textContent = '';
+      marks.forEach(({ p, list }) => {
+        const on = list.some(k => k.id === flashId);
+        const box = make(od, 'div', `position:absolute;box-sizing:border-box;pointer-events:none;border:${on ? 4 : 2}px solid #d97706;background:rgba(251,191,36,${on ? .25 : .1});border-radius:4px;left:${p.left}px;top:${p.top}px;width:${p.width}px;height:${p.height}px;`);
+        const badge = button(list.map(k => k.n).join(', '), () => {
+          if (opts.reveal) opts.reveal();
+          const t = host && host.querySelector(`[data-comment="${list[0].id}"]`);
+          if (t) t.scrollIntoView({ block: 'nearest' });
+        }, false, od);
+        badge.style.cssText += 'position:absolute;right:0;bottom:0;pointer-events:auto;background:#92400e;border-color:#92400e;color:#fff;padding:1px 8px;';
+        badge.title = list.map(k => k.text).join('\n\n');
+        badge.setAttribute('aria-label', `Comment ${list.map(k => k.n).join(', ')}: ${badge.title}`);
+        box.appendChild(badge); l.appendChild(box);
+      });
+    }
+
+    function clearHover() { hoverEl = null; if (layers.hover) layers.hover.textContent = ''; }
+    function onMove(e) {
+      if (!host || !host.getClientRects().length || !context()) { clearHover(); return; }
+      const t = e.target;
+      if (!t || !t.closest || t.closest('[data-rcpi-comment-ui],[id^="rcpi-audit"]')) return;
+      const block = cmBlockFor(t), r = t.closest('.row'), el = block || r;
+      if (!el) { clearHover(); return; }
+      if (el === hoverEl) return;
+      hoverEl = el;
+      const doc = el.ownerDocument, p = place(el);
+      const l = layer(doc, 'hover', 'position:absolute;left:0;top:0;width:0;height:0;z-index:1845000;');
+      l.textContent = '';
+      if (!p) return;
+      l.appendChild(make(doc, 'div', `position:absolute;box-sizing:border-box;pointer-events:none;border:2px dashed #002d72;border-radius:4px;left:${p.left}px;top:${p.top}px;width:${p.width}px;height:${p.height}px;`));
+      const bar = make(doc, 'div', `position:absolute;display:flex;gap:4px;justify-content:flex-end;left:${p.left}px;top:${p.top}px;width:${p.width}px;pointer-events:none;`);
+      const addBtn = (label, target, type) => { const b = button(label, () => { const a = describeBlock(target, type); clearHover(); startDraft(a); }, true, doc); b.style.pointerEvents = 'auto'; bar.appendChild(b); };
+      if (block && !block.matches('.row')) addBtn('+ Comment', block, 'block');
+      if (r) addBtn('+ Row comment', r, 'row');
+      l.appendChild(bar);
+    }
+
+    let tick = 0;
+    function refresh() {
+      const c = context(), doc = opts.getDoc();
+      if (opts.canHover && doc !== hoverDoc) {
+        if (hoverDoc) hoverDoc.removeEventListener('mousemove', onMove, true);
+        hoverDoc = doc;
+        if (doc) doc.addEventListener('mousemove', onMove, true);
+      }
+      if (++tick % 8 === 0) found.clear();
+      if (hoverEl && (!host || !host.getClientRects().length)) clearHover();
+      if (draft && (!c || draft.page !== c.page.key)) draft = null;
+      draw();
+      const state = (c ? c.page.key : '') + (localStorage.getItem(COMMENTS_KEY) || '') + [...found].map(([id, el]) => id + !!el).sort().join();
+      if (state !== shown && !draft) { shown = state; render(); }
+    }
+    const timer = setInterval(() => { try { refresh(); } catch (e) { console.warn('[rcpi] comments refresh failed', e); } }, 300);
+
+    return {
+      mount(el) { host = el; shown = ''; render(); },
+      addFor,
+      destroy() {
+        clearInterval(timer);
+        if (hoverDoc) hoverDoc.removeEventListener('mousemove', onMove, true);
+        Object.values(layers).forEach(l => l.remove());
+        host = null;
+      },
+    };
+  }
+
   // ─── EXPORT ───────────────────────────────────────────────────────────
   const API = {
-    version: '1.0.1',
+    version: '1.0.2',
     config: CFG,
 
     // generic
@@ -1427,6 +1810,9 @@
 
     // ui
     createDockedShell,
+
+    // block comments
+    createBlockComments, describeBlock, findBlock, mergeSitting, commentsWordHtml,
 
     // registries (expansion points)
     registerA11yCheck, registerFixCheck, runCustomFixChecks, registerAuditTab, CUSTOM_AUDIT_TABS,

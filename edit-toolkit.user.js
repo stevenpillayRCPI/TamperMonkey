@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.16
+// @version      10.3.17
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -2836,6 +2836,7 @@
           <button class="bb-tab" role="tab" aria-selected="false" data-tab="edit">Edit</button>
           <button class="bb-tab" role="tab" aria-selected="false" data-tab="audit">Audit</button>
           <button class="bb-tab" role="tab" aria-selected="false" data-tab="replacements">Replaces</button>
+          <button class="bb-tab" role="tab" aria-selected="false" data-tab="comments" title="Comments" aria-label="Comments">💬</button>
         </div>
         <div id="bb-tk-undo" style="display:none;"><span></span><button class="bb-btn bb-btn-goto">Undo</button></div>
         <div id="bb-tk-panels">
@@ -2874,6 +2875,7 @@
             <p class="bb-hint">Content quality checks. Click an item to highlight it in the editor.</p>
             <div id="bb-tk-audit-list"></div>
           </div>
+          <div id="bb-tk-comments" class="bb-tabpanel"></div>
           <div id="bb-tk-replacements" class="bb-tabpanel">
             <p class="bb-hint">Saved find/replace rules. Ticked rules run from here and also appear in <b>Check &amp; fix page issues</b>. The number is the match count on this page. Rules run top to bottom.</p>
             <div class="bb-tk-toolrow">
@@ -10192,9 +10194,32 @@ function addParagraphToRow(rowEl) {
     else document.addEventListener('DOMContentLoaded', init, { once: true });
   }
 
+  // ─── BLOCK COMMENTS ─────────────────────────────────────────────────────────
+  // Comments made in view mode (Audit Toolkit), highlighted over the editor.
+  function initBlockComments() {
+    if (!S || !S.createBlockComments) return;
+    const comments = S.createBlockComments({
+      uiDoc: document,
+      say: m => toast(m, /fail|could not/i.test(m) ? 'error' : 'success'),
+      getDoc: () => (syncTinyRefs() ? tinyDoc : null),
+      getPage: () => {
+        const url = S.editUrlToViewUrl(location.pathname);
+        const key = url && S.topicKeyFromViewUrl(url);
+        if (!key) return null;
+        const h1 = tinyDoc && tinyDoc.body && tinyDoc.body.querySelector('h1');
+        return { key, url, title: ((h1 && h1.textContent) || document.title || '').replace(/\s+/g, ' ').trim() };
+      },
+      frame: () => (tinyFrame && tinyFrame.isConnected ? frameBox() : null),
+      locate: (el, label) => { syncTinyRefs(); showAuditIssue(el, label, false); },
+      reveal: () => { setMinimized(false); showTab('comments'); },
+    });
+    comments.mount(document.getElementById('bb-tk-comments'));
+  }
+
   // ─── INIT ───────────────────────────────────────────────────────────────────
   function init() {
     buildPanel();
+    initBlockComments();
     attachIconSwapListener();
     attachMutationObserver();
     attachEditorListeners();
