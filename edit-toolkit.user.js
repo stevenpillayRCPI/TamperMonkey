@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.12
+// @version      10.3.16
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -3286,20 +3286,192 @@
     panelBlock(body, 'bb-hint', 'Images, links, icons, cards and table cells have more options on Alt+right-click.');
   }
 
-  // ── Right-click menu: placement entries and hover previews ──
-  function prependPlacementItems(menu, ctx) {
-    const comp = componentAt(ctx.tgt);
-    const make = (label, fn) => {
+  // ── Right-click menu: short layout and hover previews ──
+  // Every menu opened by a right-click is trimmed here: shared actions first,
+  // then the few items that matter for what was clicked, then "More" with
+  // everything else the opener built.
+  const KEEP_ALL_MENUS = ['bb-table-menu', 'bb-link-menu', 'bb-reveal-menu', 'bb-iframe-menu',
+    'bb-youtube-menu', 'bb-pdf-embed-menu', 'bb-animated-icon-menu'];
+  const KEEP_IN_MENU = {
+    'bb-image-menu': /wrap in figure|decorative|content image|add caption|transcript accordion|set alt text/i,
+    'bb-card-menu': /change icon|icon header|animated icon/i,
+    'bb-component-menu': /swap to|convert to/i,
+    'bb-row-menu': null,
+  };
+
+  // New row and Component, side by side at the top of a menu.
+  function addPair(onRow, onComponent) {
+    const wrap = document.createElement('div');
+    wrap.className = 'bb-top-pair';
+    wrap.style.cssText = 'display:flex;gap:6px;padding:18px 6px 6px;';   // top space keeps the close button clear
+    const mk = (label, icon, fn) => {
       const b = document.createElement('button');
-      b.textContent = label;
+      b.type = 'button';
+      b.dataset.bbTidy = '1';
+      b.style.cssText = 'flex:1 1 0;width:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;border:1px solid #d5dae1;border-radius:8px;padding:8px 10px;white-space:nowrap;text-align:center;';
+      const text = document.createElement('span');
+      text.textContent = label;
+      b.append(icoSpan(icon), text);
       b.addEventListener('click', () => { closeAnyMenu(); fn(); });
+      wrap.appendChild(b);
       return b;
     };
+    return { wrap, row: mk('New row', 'row', onRow), component: mk('Component', 'plus', onComponent) };
+  }
+
+  function shortenMenu(menu, ctx) {
+    const make = (label, fn, opts) => {
+      const o = opts || {};
+      const b = document.createElement('button');
+      b.textContent = label;
+      if (o.danger) b.classList.add('bb-danger');
+      if (o.target) b.__bbTarget = o.target;
+      b.addEventListener('click', e => { if (o.keepOpen) e.stopPropagation(); else closeAnyMenu(); fn(); });
+      return b;
+    };
+    const head = (text, cls) => {
+      const d = document.createElement('div');
+      d.className = cls || 'bb-ctx-head';
+      d.textContent = text;
+      return d;
+    };
     const point = { x: ctx.x, y: ctx.y };
-    const nodes = [make('+ Add component…', () => openAdd(point))];
-    if (comp) nodes.push(make('Edit component', () => openEdit(comp)));
-    const first = Array.from(menu.children).find(c => !c.classList.contains('bb-ctx-title'));
-    nodes.forEach(n => menu.insertBefore(n, first || null));
+    const id = menu.id;
+    const comp = componentAt(ctx.n);
+    const own = Array.from(menu.children).filter(c => !c.classList.contains('bb-ctx-title'));
+
+    // The thing Duplicate / Delete / spacing act on.
+    let el = ctx.n;
+    if (id === 'bb-component-menu' && comp) el = comp.el;
+    else if (id === 'bb-card-menu') el = ctx.n.closest('.card') || ctx.n;
+    else if (id === 'bb-image-menu') el = ctx.n.closest('.figure-wrapper') || ctx.n.closest('figure') || ctx.n;
+    else if (id === 'bb-table-menu') el = ctx.n.closest('table') || ctx.n;
+
+    // Sort the opener's own nodes into kept and "More".
+    let keep = [], more = [];
+    if (KEEP_ALL_MENUS.includes(id)) {
+      let inUtility = false;
+      own.forEach(n => {
+        const text = n.textContent.trim();
+        if (n.matches('.bb-ctx-sub') && text === 'Insert') inUtility = true;
+        (inUtility || /^add paragraph after|^(copy|cut) /i.test(text) ? more : keep).push(n);
+      });
+    } else {
+      const re = KEEP_IN_MENU[id];
+      own.forEach(n => {
+        const text = n.textContent.trim();
+        if (id === 'bb-card-menu' && (n.matches('.bb-chip-row') || text === 'Card style')) keep.push(n);
+        else if (n.matches('button') && re && re.test(text)) keep.push(n);
+        else more.push(n);
+      });
+    }
+
+    own.forEach(n => n.remove());   // detach first: the pop-outs below re-use these nodes
+
+    // Drop entries the shared actions below replace.
+    more = more.filter(n => !(n.matches('button') &&
+      /^(.{0,2})?(add paragraph (after|before)|add line break|duplicate (component|item)|delete item|delete this row|insert row (above|below))/i.test(n.textContent.trim())));
+    // Remove headings left with nothing under them (repeat: one removal can empty another).
+    for (let before = -1; before !== more.length;) {
+      before = more.length;
+      more = more.filter((n, i) => {
+        if (!n.matches('.bb-ctx-sub, .bb-ctx-head')) return true;
+        const next = more[i + 1];
+        return !!next && !next.matches('.bb-ctx-sub') && !(n.matches('.bb-ctx-head') && next.matches('.bb-ctx-head'));
+      });
+    }
+    // The old "Insert" and "Next to this…" headings no longer describe what is left.
+    more = more.filter(n => !(n.matches('.bb-ctx-sub, .bb-ctx-head') && /^(insert$|this item$|component$|next to this|around this)/i.test(n.textContent.trim())));
+
+    if (id === 'bb-component-menu' && keep.length) keep = [makeFlyEntry('Change version', keep)];
+    if (id === 'bb-image-menu') keep.forEach(b => { if (/transcript accordion/i.test(b.textContent)) b.textContent = 'Description accordion below'; });
+
+    // Shared actions.
+    const pair = addPair(
+      () => startPlacement({ kind: 'block', label: 'Empty row', html: TPL.wrapRow('<p><br></p>'), rowOnly: true, near: point }),
+      () => openAdd(point));
+    const change = comp ? [make('Edit component', () => openEdit(comp))] : [];
+    const adds = [];
+    const type = comp ? componentItemInfo(comp.el).type : null;
+    const item = type ? findClickedItem(comp.el, ctx.tgt, type) : null;
+    if (comp && comp.detector.items) {
+      adds.push(make(item ? 'Add item below this one' : 'Add item at end', () => {
+        const items = itemsOf(comp);
+        const at = item ? items.indexOf(item) + 1 : 0;
+        const ok = tinyWrite(() => insertItem(comp, at > 0 ? at : items.length), 'add item', { ungated: true });
+        if (ok) { toast('✓ Item added', 'success'); scheduleAudit(); refreshComponentList(); }
+      }, { target: item || comp.el }));
+    }
+
+    // Paragraph or line break above / below.
+    const space = [];
+    const spaceFor = (target, noun) => {
+      space.push(head(noun));
+      [['Paragraph above', () => addParagraphAfterElement(target, 'before')],
+       ['Paragraph below', () => addParagraphAfterElement(target, 'after')],
+       ['Line break above', () => insertBrAdjacent(target, 'before')],
+       ['Line break below', () => insertBrAdjacent(target, 'after')]]
+        .forEach(([label, fn]) => space.push(make(label, fn, { target })));
+    };
+    const block = ctx.viaParent ? null : blockAtPoint(ctx.tgt);
+    if (block && block !== el) spaceFor(block, 'This ' + (block.tagName === 'P' ? 'paragraph' : block.tagName.toLowerCase()));
+    if (id !== 'bb-row-menu' && id !== 'bb-link-menu') spaceFor(el, 'This ' + (id === 'bb-component-menu' ? 'component' : id === 'bb-card-menu' ? 'card' : id === 'bb-image-menu' ? 'image' : id === 'bb-table-menu' ? 'table' : 'element'));
+    const spaceEntry = space.length ? [makeFlyEntry('Paragraph / line break', space)] : [];
+
+    // Duplicate and delete.
+    const dup = [], del = [];
+    const removeEls = (els, label) => {
+      if (tinyWrite(() => els.forEach(n => n.remove()), label, { ungated: true })) { toast('✓ Deleted', 'success'); scheduleAudit(); refreshComponentList(); }
+    };
+    if (item) {
+      dup.push(make('Duplicate item', () => duplicateItem(comp.el, item, type), { target: item }));
+      if (itemsOf(comp).length > 1) del.push(make('Delete item', () => deleteItem(comp.el, item, type), { target: item, danger: true }));
+    }
+    if (id === 'bb-component-menu' && comp) {
+      const solo = ownsRow(comp), row = componentRow(comp.el);
+      dup.push(make('Duplicate component', () => duplicateComponent(comp.el), { target: comp.el }));
+      del.push(make('Delete component', () => removeEls(solo ? [row] : componentParts(comp), 'delete component'), { target: solo ? row : comp.el, danger: true }));
+    } else if (id === 'bb-card-menu') {
+      dup.push(make('Duplicate card', () => duplicateComponent(el), { target: el }));
+      del.push(make('Delete card', () => removeEls([el], 'delete card'), { target: el, danger: true }));
+    } else if (id === 'bb-image-menu') {
+      dup.push(make('Duplicate image', () => {
+        const ok = tinyWrite(() => {
+          const clone = el.cloneNode(true);
+          reidSubtree(clone, itemToken());
+          el.parentNode.insertBefore(clone, el.nextSibling);
+        }, 'duplicate image', { ungated: true });
+        if (ok) { toast('✓ Image duplicated', 'success'); scheduleAudit(); }
+      }, { target: el }));
+      del.push(make('Delete image', () => removeEls([el], 'delete image'), { target: el, danger: true }));
+    } else if (id === 'bb-row-menu') {
+      dup.push(make('Duplicate row', () => duplicateComponent(el), { target: el }));
+      del.push(make('Delete row', () => removeEls([el], 'delete row'), { target: el, danger: true }));
+    }
+
+    // "Edit parent" opens the menu of the next structural level up.
+    const parent = [];
+    for (let a = ctx.n.parentElement; a && a !== tinyDoc.body; a = a.parentElement) {
+      const lv = parentLevelOf(a);
+      if (!lv || lv.el === el || lv.el.contains(el) === false) continue;
+      parent.push(make(`Edit parent (${lv.label.toLowerCase()})`, () => {
+        _pendingCtx = { n: lv.el, tgt: ctx.tgt, x: ctx.x, y: ctx.y, label: lv.label, viaParent: true };
+        try { lv.open(ctx.x, ctx.y, ctx.tgt); } finally { _pendingCtx = null; }
+      }, { target: lv.el, keepOpen: true }));
+      break;
+    }
+
+    const moreEntry = more.some(n => n.matches('button, .bb-chip-row') || n.querySelector('button')) ? [makeFlyEntry('More', more)] : [];
+    menu.appendChild(pair.wrap);
+    // Groups run from the clicked thing outward; delete goes to the red group.
+    [['Change this', [...change, ...keep]], ['Add', [...adds, ...spaceEntry]], ['Copy', dup], ['Elsewhere', [...parent, ...moreEntry]]]
+      .filter(([, nodes]) => nodes.length)
+      .forEach(([title, nodes]) => {
+        const line = document.createElement('div');
+        line.className = 'bb-ctx-div';
+        menu.append(line, head(title), ...nodes);
+      });
+    del.forEach(n => menu.appendChild(n));
   }
 
   function attachMenuPreviews(menu, ctx) {
@@ -5426,10 +5598,19 @@
     const gapMenu = document.createElement('div');
     gapMenu.id = 'bb-insertrow-menu';
     gapMenu.className = 'bb-ctx-menu';
-    const addBtn = document.createElement('button');
-    addBtn.textContent = '+ Add component…';
-    addBtn.addEventListener('click', () => { closeAnyMenu(); openAdd({ x, y }); });
-    gapMenu.appendChild(addBtn);
+    // "+ New row": goes into the page-level gap nearest the click height.
+    const pageRows = Array.from(tinyDoc.body.querySelectorAll('.row.wysiwyg-mode'))
+      .filter(r => !r.parentElement.closest('.row') && r.getClientRects().length);
+    const below = pageRows.find(r => { const b = r.getBoundingClientRect(); return y < b.top + b.height / 2; });
+    const anchor = below || pageRows[pageRows.length - 1] || null;
+    const pos = below ? 'before' : 'after';
+    const pair = addPair(() => insertRow(anchor, pos), () => openAdd({ x, y }));
+    const rowBtn = pair.row;
+    if (anchor) {
+      rowBtn.addEventListener('mouseenter', () => showEdgeLine(screenRect(anchor), pos === 'before' ? 'top' : 'bottom', 'New row here'));
+      rowBtn.addEventListener('mouseleave', hideOutlines);
+    }
+    gapMenu.appendChild(pair.wrap);
     positionMenu(gapMenu, x, y);
   }
 
@@ -5919,7 +6100,8 @@ function insertRow(anchorRow, position) {
     const tmp = tinyDoc.createElement('div');
     tmp.innerHTML = TPL.wrapRow('<p><br></p>');
     const newRow = tmp.firstElementChild;
-    anchorRow.parentNode.insertBefore(newRow, position === 'before' ? anchorRow : anchorRow.nextSibling);
+    if (anchorRow) anchorRow.parentNode.insertBefore(newRow, position === 'before' ? anchorRow : anchorRow.nextSibling);
+    else (tinyDoc.body.querySelector('.container') || tinyDoc.body).appendChild(newRow);
     ed.focus();
     const rng = tinyDoc.createRange();
     rng.setStart(newRow.querySelector('.editable-row-content p'), 0); rng.collapse(true);
@@ -6449,26 +6631,18 @@ function addParagraphToRow(rowEl) {
     }
   }
 
-  // ─── MERGED CONTEXT MENU + MENU STYLE + MENU DESIGN ────────────────────────
-  // Every Alt+right-click menu is built by its own opener (row, card, component,
-  // reveal, image, link, table...). positionMenu() is the one place they all pass
-  // through, so merging, layout and tidying happen there (decorateMenu):
-  //  • BREADCRUMB: "Row > Accordion item > Card" replaces the title.
-  //  • PARENT LEVELS: the menus of every structural parent (card, component,
-  //    click-and-reveal, row) are appended as expandable sections, so a row
-  //    colour can be changed from inside any component. Parent menus are built
-  //    by calling the real openers in capture mode, so they never drift.
-  //  • TIDY: leading symbols are stripped from labels, line icons are added,
-  //    destructive actions are moved to a red group at the bottom.
-  //  • STYLE (Settings, gear in the panel header): "flyout" (default) turns each
-  //    group into a pop-out entry; "flat" keeps one list.
+  // ─── MENU LAYOUT + STYLE + DESIGN ───────────────────────────────────────────
+  // Every Alt+right-click menu is built by its own opener and passes through
+  // positionMenu(), where shortenMenu() trims it and decorateMenu() tidies it:
+  // leading symbols stripped, line icons added, destructive actions grouped.
+  // STYLE (Settings, gear in the panel header): "flyout" (default) turns each
+  // group into a pop-out entry; "flat" keeps one list.
   const MENU_STYLE_KEY = 'bb-menu-style';
   function getMenuStyle() {
     try { return GM_getValue(MENU_STYLE_KEY, 'flyout') === 'flat' ? 'flat' : 'flyout'; } catch { return 'flyout'; }
   }
 
   let _pendingCtx = null;   // set by onContextMenu for the first menu of a right-click
-  let _capture = null;      // when set, positionMenu hands the built menu back instead of showing it
 
   // ── icons (inline line icons, drawn in currentColor) ──
   const BB_ICONS = {
@@ -6502,6 +6676,8 @@ function addParagraphToRow(rowEl) {
     [/delete|remove|\bcut\b|trash/, 'trash'],
     [/copy|duplicate/, 'copy'],
     [/line break|<br>/, 'brk'],
+    [/change version/, 'swap'],
+    [/^more$/, 'layers'],
     [/paragraph/, 'para'],
     [/wrap/, 'wrap'],
     [/split/, 'split'],
@@ -6587,15 +6763,6 @@ function addParagraphToRow(rowEl) {
     return lv ? lv.label.toLowerCase() : 'component';
   }
 
-  function captureLevelMenu(lv, x, y, tgt) {
-    const prev = _capture;
-    _capture = { menu: null };
-    try { lv.open(x, y, tgt); } catch (err) { dbg('level capture failed', lv.label, err); }
-    const m = _capture.menu;
-    _capture = prev;
-    return m;
-  }
-
   // ── tidy: labels, icons, destructive group ──
   const NO_TIDY_SEL = '.bb-chip, .bb-swatch-btn, .bb-hex-apply, .bb-ctx-close, .bb-level-toggle, .bb-fly-head, .bb-crumb';
   function tidyButton(b) {
@@ -6640,104 +6807,6 @@ function addParagraphToRow(rowEl) {
     div.className = 'bb-ctx-div';
     container.appendChild(div);
     danger.forEach(d => container.appendChild(d));
-  }
-
-  // ── parent levels ──
-  function appendParentLevels(menu, ctx, x, y) {
-    const stop = tinyDoc && tinyDoc.body;
-    const seen = new Set();
-    const self = parentLevelOf(ctx.n);
-    if (self) seen.add(self.el);
-    const lvls = [];
-    for (let a = ctx.n.parentElement; a && a !== stop; a = a.parentElement) {
-      const lv = parentLevelOf(a);
-      if (lv && !seen.has(lv.el)) { seen.add(lv.el); lvls.push(lv); }
-    }
-    const flyout = getMenuStyle() === 'flyout';
-    const infos = [];
-    lvls.forEach(lv => {
-      const cap = captureLevelMenu(lv, x, y, ctx.tgt);
-      if (!cap) return;
-      const nodes = Array.from(cap.children).filter(c => !c.classList.contains('bb-ctx-title') && !c.classList.contains('bb-ctx-close'));
-      if (!nodes.length) return;
-      const { rest, danger } = prepNodes(nodes);
-      const wrap = document.createElement('div');
-      wrap.className = 'bb-ctx-level';
-      wrap.dataset.title = lv.label;
-      wrap.__bbEl = lv.el;
-      const toggle = document.createElement('button');
-      toggle.type = 'button';
-      toggle.className = 'bb-level-toggle';
-      toggle.setAttribute('aria-expanded', 'false');
-      const lab = document.createElement('span');
-      lab.className = 'bb-level-label';
-      lab.textContent = lv.label;
-      const arrow = document.createElement('span');
-      arrow.className = 'bb-fly-arrow bb-level-arrow';
-      arrow.innerHTML = chevSvg(14);
-      toggle.appendChild(icoSpan(iconKeyFor(lv.label)));
-      toggle.appendChild(lab);
-      toggle.appendChild(arrow);
-      const body = document.createElement('div');
-      body.className = 'bb-ctx-level-body';
-      body.style.display = 'none';
-      (flyout ? buildFlyNodes(rest) : rest).forEach(n => body.appendChild(n));
-      appendDangerZone(body, danger);
-      const setOpen = (open) => {
-        body.style.display = open ? '' : 'none';
-        wrap.classList.toggle('is-open', open);
-        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-      };
-      toggle.addEventListener('click', (e) => { e.stopPropagation(); setOpen(body.style.display === 'none'); });
-      wrap.appendChild(toggle);
-      wrap.appendChild(body);
-      infos.push({ label: lv.label, wrap, open: () => { setOpen(true); try { wrap.scrollIntoView({ block: 'nearest' }); } catch {} } });
-    });
-    if (infos.length) {
-      const head = document.createElement('div');
-      head.className = 'bb-ctx-parents-head';
-      head.textContent = 'Parent levels';
-      menu.appendChild(head);
-      infos.forEach(i => menu.appendChild(i.wrap));
-    }
-    return infos;
-  }
-
-  const CRUMB_NAMES = {
-    'table-cell': 'Table cell', 'image-options': 'Image', 'link-menu': 'Link', 'icon-swap': 'Icon',
-    'youtube-menu': 'YouTube', 'pdf-embed-menu': 'PDF', 'iframe-menu': 'Embed', 'animated-icon-header-menu': 'Animated icon',
-  };
-  function crumbLabel(ctx) {
-    const lv = parentLevelOf(ctx.n);
-    if (lv) return lv.label;
-    return CRUMB_NAMES[ctx.label] || 'Selection';
-  }
-  function addBreadcrumb(menu, ctx, infos) {
-    const bar = document.createElement('div');
-    bar.className = 'bb-crumbs';
-    const items = infos.slice().reverse().map(i => ({ label: i.label, info: i }));
-    items.push({ label: crumbLabel(ctx), current: true });
-    items.forEach((it, idx) => {
-      if (idx) {
-        const sep = document.createElement('span');
-        sep.className = 'bb-crumb-sep';
-        sep.setAttribute('aria-hidden', 'true');
-        sep.innerHTML = chevSvg(12);
-        bar.appendChild(sep);
-      }
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'bb-crumb' + (it.current ? ' is-current' : '');
-      b.textContent = it.label;
-      if (it.info) {
-        b.title = 'Show ' + it.label + ' options';
-        b.addEventListener('click', (e) => { e.stopPropagation(); it.info.open(); });
-      } else b.disabled = true;
-      bar.appendChild(b);
-    });
-    const title = menu.querySelector(':scope > .bb-ctx-title');
-    if (title) title.remove();
-    menu.insertBefore(bar, menu.firstChild);
   }
 
   // ── pop-out groups ──
@@ -6829,10 +6898,6 @@ function addParagraphToRow(rowEl) {
       const { rest, danger } = prepNodes(nodes);
       (flyout ? buildFlyNodes(rest) : rest).forEach(n => menu.appendChild(n));
       appendDangerZone(menu, danger);
-      if (ctx && ctx.n && tinyDoc) {
-        const infos = appendParentLevels(menu, ctx, x, y);
-        addBreadcrumb(menu, ctx, infos);
-      }
     } catch (err) { dbg('decorateMenu failed (menu left as built)', err); }
   }
 
@@ -6868,18 +6933,18 @@ function addParagraphToRow(rowEl) {
       line.className = 'bb-ctx-div';
       group.push(line);
     }
-    const top = kids.find(n => !n.matches('.bb-crumbs, .bb-ctx-title'));
+    const top = kids.find(n => !n.matches('.bb-crumbs, .bb-ctx-title, .bb-top-pair'));
     if (top && top !== head) group.forEach(n => menu.insertBefore(n, top));
   }
 
   // ─── SHARED MENU HELPERS ────────────────────────────────────────────────────
   function positionMenu(menu, x, y, absolute) {
-    // Capture mode: a parent level's menu is being built for merging, not shown.
-    if (_capture) { _capture.menu = menu; return; }
     const ctx = _pendingCtx; _pendingCtx = null;
     appendBrItems(menu);
-    if (ctx && ctx.n && tinyDoc) prependPlacementItems(menu, ctx);
+    if (ctx && ctx.n && tinyDoc) shortenMenu(menu, ctx);
     decorateMenu(menu, ctx, x, y);
+    const topPair = menu.querySelector(':scope > .bb-top-pair');
+    if (topPair) menu.insertBefore(topPair, menu.firstChild);   // buttons sit above the title
     if (menu.id === 'bb-table-menu') liftGroup(menu, 'Structure');
     if (ctx && ctx.n && tinyDoc) attachMenuPreviews(menu, ctx);
     // Small × button, top-right, as a backup way to dismiss the menu — the
