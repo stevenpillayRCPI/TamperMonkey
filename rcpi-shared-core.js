@@ -1,6 +1,6 @@
 /* =====================================================================
  * RCPI Toolkit — Shared Core
- * Version: 1.0.2
+ * Version: 1.0.3
  * ---------------------------------------------------------------------
  * Canonical detection rules + generic helpers used by BOTH the Block
  * Builder Edit Toolkit (edit mode) and the Brightspace Audit Toolkit
@@ -1507,6 +1507,7 @@
   function createBlockComments(opts) {
     const ui = opts.uiDoc || document;
     let host = null, draft = null, shown = '', hoverDoc = null, hoverEl = null, flashId = null;
+    let zone = null, menuOpen = false, taken = [], pending = null;
     const found = new Map();
     const layers = {};
     const say = opts.say || (m => toast(m, ui));
@@ -1602,7 +1603,7 @@
       }));
       row(host, button('+ Page comment', () => startDraft(null), true),
         button('Export Word', () => exportFile('doc')), button('Export backup', () => exportFile('json')), button('Import', importFile));
-      if (opts.canHover) host.appendChild(make(ui, 'p', 'font-size:12px;color:#494c4e;margin:4px 0;', 'Hover over the page to comment on a block or row.'));
+      if (opts.canHover) host.appendChild(make(ui, 'p', 'font-size:12px;color:#494c4e;margin:4px 0;', 'Hover over the page and use the margin icons, or Alt+right-click, to comment on a block or row.'));
       if (draft && !draft.id) {
         const box = make(ui, 'div', 'border:2px solid #002d72;border-radius:6px;padding:8px;margin:8px 0;');
         box.appendChild(make(ui, 'div', 'font-size:12px;font-weight:700;margin-bottom:4px;', draft.anchor ? draft.anchor.label : 'Whole page'));
@@ -1692,6 +1693,47 @@
       return width > 0 && height > 0 ? { left, top, width, height } : null;
     }
     const overlayDoc = doc => opts.frame ? ui : doc;
+    const ICON = 22;
+    // Spot for a stack of icons beside an element: left of its outermost row,
+    // else right of it, else tucked inside its top left corner.
+    function margin(el) {
+      let outer = el;
+      for (let r = el.closest('.row'); r; r = r.parentElement && r.parentElement.closest('.row')) outer = r;
+      const doc = el.ownerDocument, w = doc.defaultView;
+      const r = el.getBoundingClientRect(), o = outer.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      const width = doc.documentElement.clientWidth;
+      // A row's column padding is blank, so it counts as margin too.
+      const pad = (col, side) => col ? parseFloat(w.getComputedStyle(col)['padding' + side]) || 0 : 0;
+      const isRow = outer.matches('.row');
+      const start = o.left + (isRow ? pad(outer.firstElementChild, 'Left') : 0);
+      const end = o.right - (isRow ? pad(outer.lastElementChild, 'Right') : 0);
+      const side = start >= ICON ? 'left' : width - end >= ICON ? 'right' : 'inside';
+      const x = side === 'left' ? Math.max(0, o.left - ICON - 1) : side === 'right' ? Math.min(width - ICON, o.right + 1) : Math.max(r.left, 0) + 1;
+      if (!opts.frame) return { side, x: x + w.scrollX, y: r.top + w.scrollY };
+      const f = opts.frame();
+      if (!f || r.bottom <= 0 || r.top >= f.bottom - f.top - ICON) return null;
+      return { side, x: x + f.left, y: Math.max(r.top, 0) + f.top };
+    }
+    // First free height at or below y in that column, so icons never stack on each other.
+    function freeY(x, y) {
+      let hit;
+      while ((hit = taken.find(t => Math.abs(t.x - x) < ICON && y < t.y + ICON && y + ICON > t.y))) y = hit.y + ICON + 2;
+      return y;
+    }
+    const ICON_CSS = `position:absolute;box-sizing:border-box;width:${ICON}px;height:${ICON}px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:5px;cursor:pointer;pointer-events:auto;font:700 11px/1 Lato,sans-serif;`;
+    // A speech bubble; for rows it sits inside a dotted box.
+    function bubble(doc, type) {
+      const NS = 'http://www.w3.org/2000/svg';
+      const svg = doc.createElementNS(NS, 'svg');
+      svg.setAttribute('viewBox', '0 0 20 20'); svg.setAttribute('width', '18'); svg.setAttribute('height', '18');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.style.cssText = 'display:block;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linejoin:round;pointer-events:none;';
+      const path = (d, dash) => { const p = doc.createElementNS(NS, 'path'); p.setAttribute('d', d); if (dash) p.setAttribute('stroke-dasharray', dash); svg.appendChild(p); };
+      if (type === 'row') { path('M1 1H19V19H1Z', '2.5 2'); path('M5 6H15V12.5H10L7.5 15V12.5H5Z'); }
+      else path('M2.5 3.5H17.5V13.5H10L6 17V13.5H2.5Z');
+      return svg;
+    }
     function draw() {
       const c = context(), doc = opts.getDoc();
       if (!doc || !doc.body) return;
@@ -1704,58 +1746,141 @@
         if (el === undefined || (el && !el.isConnected)) { el = findBlock(doc, k.anchor); found.set(k.id, el); }
         if (el) groups.set(el, (groups.get(el) || []).concat(k));
       });
+      taken = [];
       const marks = [];
-      groups.forEach((list, el) => { const p = place(el); if (p) marks.push({ p, list }); });
-      const sig = JSON.stringify(marks.map(m => [m.p, m.list.map(k => [k.n, k.id === flashId])]));
+      [...groups].forEach(([el, list]) => {
+        const p = place(el), m = p && margin(el);
+        if (!p) return;
+        const badges = [];
+        if (m) list.forEach(k => { const y = freeY(m.x, m.y); taken.push({ x: m.x, y }); badges.push({ k, x: m.x, y }); });
+        marks.push({ p, badges, on: list.some(k => k.id === flashId) });
+      });
+      const sig = JSON.stringify(marks.map(m => [m.p, m.on, m.badges.map(b => [b.k.n, b.k.id, b.k.text, b.x, b.y])]));
       if (l.dataset.sig === sig) return;
       l.dataset.sig = sig;
       l.textContent = '';
-      marks.forEach(({ p, list }) => {
-        const on = list.some(k => k.id === flashId);
-        const box = make(od, 'div', `position:absolute;box-sizing:border-box;pointer-events:none;border:${on ? 4 : 2}px solid #d97706;background:rgba(251,191,36,${on ? .25 : .1});border-radius:4px;left:${p.left}px;top:${p.top}px;width:${p.width}px;height:${p.height}px;`);
-        const badge = button(list.map(k => k.n).join(', '), () => {
-          if (opts.reveal) opts.reveal();
-          const t = host && host.querySelector(`[data-comment="${list[0].id}"]`);
-          if (t) t.scrollIntoView({ block: 'nearest' });
-        }, false, od);
-        badge.style.cssText += 'position:absolute;right:0;bottom:0;pointer-events:auto;background:#92400e;border-color:#92400e;color:#fff;padding:1px 8px;';
-        badge.title = list.map(k => k.text).join('\n\n');
-        badge.setAttribute('aria-label', `Comment ${list.map(k => k.n).join(', ')}: ${badge.title}`);
-        box.appendChild(badge); l.appendChild(box);
+      marks.forEach(({ p, badges, on }) => {
+        l.appendChild(make(od, 'div', `position:absolute;box-sizing:border-box;pointer-events:none;border:${on ? 4 : 2}px solid #d97706;background:rgba(251,191,36,${on ? .25 : .1});border-radius:4px;left:${p.left}px;top:${p.top}px;width:${p.width}px;height:${p.height}px;`));
+        badges.forEach(({ k, x, y }) => {
+          const badge = button(String(k.n), () => {
+            if (opts.reveal) opts.reveal();
+            const t = host && host.querySelector(`[data-comment="${k.id}"]`);
+            if (t) t.scrollIntoView({ block: 'nearest' });
+          }, false, od);
+          badge.style.cssText = `${ICON_CSS}border:1px solid #92400e;background:#92400e;color:#fff;left:${x}px;top:${y}px;`;
+          badge.title = k.text;
+          badge.setAttribute('aria-label', `Comment ${k.n}: ${k.text}`);
+          l.appendChild(badge);
+        });
       });
     }
 
-    function clearHover() { hoverEl = null; if (layers.hover) layers.hover.textContent = ''; }
-    function onMove(e) {
-      if (!host || !host.getClientRects().length || !context()) { clearHover(); return; }
-      const t = e.target;
-      if (!t || !t.closest || t.closest('[data-rcpi-comment-ui],[id^="rcpi-audit"]')) return;
-      const block = cmBlockFor(t), r = t.closest('.row'), el = block || r;
-      if (!el) { clearHover(); return; }
-      if (el === hoverEl) return;
-      hoverEl = el;
-      const doc = el.ownerDocument, p = place(el);
+    const hold = () => { clearTimeout(pending); pending = null; };
+    function clearHover() { hold(); hoverEl = null; zone = null; menuOpen = false; if (layers.hover) layers.hover.textContent = ''; }
+    function hoverLayer(doc) {
       const l = layer(doc, 'hover', 'position:absolute;left:0;top:0;width:0;height:0;z-index:1845000;');
       l.textContent = '';
-      if (!p) return;
-      l.appendChild(make(doc, 'div', `position:absolute;box-sizing:border-box;pointer-events:none;border:2px dashed #002d72;border-radius:4px;left:${p.left}px;top:${p.top}px;width:${p.width}px;height:${p.height}px;`));
-      const bar = make(doc, 'div', `position:absolute;display:flex;gap:4px;justify-content:flex-end;left:${p.left}px;top:${p.top}px;width:${p.width}px;pointer-events:none;`);
-      const addBtn = (label, target, type) => { const b = button(label, () => { const a = describeBlock(target, type); clearHover(); startDraft(a); }, true, doc); b.style.pointerEvents = 'auto'; bar.appendChild(b); };
-      if (block && !block.matches('.row')) addBtn('+ Comment', block, 'block');
-      if (r) addBtn('+ Row comment', r, 'row');
-      l.appendChild(bar);
+      const box = make(doc, 'div', 'position:absolute;box-sizing:border-box;pointer-events:none;border:2px dashed #002d72;border-radius:4px;display:none;');
+      l.appendChild(box);
+      const outline = el => {
+        const p = el && place(el);
+        if (p) Object.assign(box.style, { display: 'block', left: p.left + 'px', top: p.top + 'px', width: p.width + 'px', height: p.height + 'px' });
+      };
+      return { l, outline };
     }
+    function targetsAt(t) {
+      if (!t || !t.closest || t.closest('[id^="rcpi-audit"]')) return [];
+      const block = cmBlockFor(t), r = t.closest('.row'), list = [];
+      if (block && !block.matches('.row')) list.push({ type: 'block', el: block, label: 'Comment on block' });
+      if (r) list.push({ type: 'row', el: r, label: 'Comment on row' });
+      return list;
+    }
+    // A button for one target; pointing at it outlines what it will comment on.
+    function targetButton(doc, target, outline, back) {
+      const b = button('', () => { const a = describeBlock(target.el, target.type); clearHover(); startDraft(a); }, true, doc);
+      b.title = target.label;
+      b.setAttribute('aria-label', target.label);
+      b.appendChild(bubble(doc, target.type));
+      ['mouseenter', 'focus'].forEach(n => b.addEventListener(n, () => outline(target.el)));
+      ['mouseleave', 'blur'].forEach(n => b.addEventListener(n, () => outline(back)));
+      return b;
+    }
+    function onMove(e) {
+      if (menuOpen) return;
+      if (!host || !host.getClientRects().length || !context()) { clearHover(); return; }
+      const t = e.target;
+      if (!t || !t.closest) return;
+      if (t.closest('[data-rcpi-comment-ui]')) { hold(); return; }
+      // Crossing the gap between the element and its icons keeps them in place.
+      if (zone && hoverEl && hoverEl.isConnected && e.clientX >= zone.l && e.clientX <= zone.r && e.clientY >= zone.t && e.clientY <= zone.b) { hold(); return; }
+      const targets = targetsAt(t);
+      const el = targets.length ? targets[0].el : null;
+      if (el === hoverEl) { hold(); return; }
+      // A short delay before moving the icons, so a slanted path can still reach them.
+      hold();
+      if (!hoverEl) show(targets);
+      else pending = setTimeout(() => show(targets), 250);
+    }
+    function show(targets) {
+      clearHover();
+      if (!targets.length) return;
+      const el = targets[0].el;
+      hoverEl = el;
+      const doc = el.ownerDocument, m = margin(el);
+      if (!m) return;
+      const { l, outline } = hoverLayer(doc);
+      outline(el);
+      let y = m.y;
+      targets.forEach(target => {
+        y = freeY(m.x, y);
+        const b = targetButton(doc, target, outline, el);
+        b.style.cssText = `${ICON_CSS}border:1px solid #002d72;background:#002d72;color:#fff;left:${m.x}px;top:${y}px;`;
+        l.appendChild(b);
+        y += ICON + 2;
+      });
+      const r = el.getBoundingClientRect(), x = m.x - doc.defaultView.scrollX, bottom = y - doc.defaultView.scrollY;
+      // Only the strip holding the icons (and the gap to the element) is held.
+      zone = { l: m.side === 'right' ? Math.min(r.right, x) : x, r: m.side === 'left' ? Math.max(r.left, x + ICON) : x + ICON, t: r.top - 8, b: bottom + 8 };
+    }
+    // Alt+right-click: the same two choices in a small menu at the pointer.
+    function onMenu(e) {
+      if (!e.altKey || !context()) return;
+      const targets = targetsAt(e.target);
+      if (!targets.length) return;
+      e.preventDefault(); e.stopPropagation();
+      clearHover();
+      menuOpen = true;
+      const doc = e.target.ownerDocument, w = doc.defaultView;
+      const { l, outline } = hoverLayer(doc);
+      const x = Math.max(0, Math.min(e.clientX, doc.documentElement.clientWidth - 200)) + w.scrollX;
+      const menu = make(doc, 'div', `position:absolute;left:${x}px;top:${e.clientY + w.scrollY}px;width:196px;box-sizing:border-box;padding:4px;display:flex;flex-direction:column;gap:2px;background:#fff;border:1px solid #6e7477;border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.2);`);
+      menu.setAttribute('role', 'menu');
+      targets.forEach(target => {
+        const b = targetButton(doc, target, outline, null);
+        b.style.cssText = BTN + 'display:flex;gap:8px;align-items:center;border:0;text-align:left;';
+        b.setAttribute('role', 'menuitem');
+        b.appendChild(doc.createTextNode(target.label));
+        menu.appendChild(b);
+      });
+      l.appendChild(menu);
+      outline(targets[0].el);
+      menu.querySelector('button').focus({ preventScroll: true });
+    }
+    function onDown(e) { if (menuOpen && !(e.target.closest && e.target.closest('[data-rcpi-comment-ui]'))) clearHover(); }
+    function onKey(e) { if (menuOpen && e.key === 'Escape') clearHover(); }
+    const LISTEN = [['mousemove', onMove], ['contextmenu', onMenu], ['mousedown', onDown], ['keydown', onKey]];
+    const listen = (doc, on) => LISTEN.forEach(([n, fn]) => doc[on ? 'addEventListener' : 'removeEventListener'](n, fn, true));
 
     let tick = 0;
     function refresh() {
       const c = context(), doc = opts.getDoc();
       if (opts.canHover && doc !== hoverDoc) {
-        if (hoverDoc) hoverDoc.removeEventListener('mousemove', onMove, true);
+        if (hoverDoc) listen(hoverDoc, false);
         hoverDoc = doc;
-        if (doc) doc.addEventListener('mousemove', onMove, true);
+        if (doc) listen(doc, true);
       }
       if (++tick % 8 === 0) found.clear();
-      if (hoverEl && (!host || !host.getClientRects().length)) clearHover();
+      if (hoverEl && !menuOpen && (!host || !host.getClientRects().length)) clearHover();
       if (draft && (!c || draft.page !== c.page.key)) draft = null;
       draw();
       const state = (c ? c.page.key : '') + (localStorage.getItem(COMMENTS_KEY) || '') + [...found].map(([id, el]) => id + !!el).sort().join();
@@ -1768,7 +1893,7 @@
       addFor,
       destroy() {
         clearInterval(timer);
-        if (hoverDoc) hoverDoc.removeEventListener('mousemove', onMove, true);
+        if (hoverDoc) listen(hoverDoc, false);
         Object.values(layers).forEach(l => l.remove());
         host = null;
       },
@@ -1777,7 +1902,7 @@
 
   // ─── EXPORT ───────────────────────────────────────────────────────────
   const API = {
-    version: '1.0.2',
+    version: '1.0.3',
     config: CFG,
 
     // generic
