@@ -1,6 +1,6 @@
 /* =====================================================================
  * RCPI Toolkit — Shared Core
- * Version: 1.0.3
+ * Version: 1.0.4
  * ---------------------------------------------------------------------
  * Canonical detection rules + generic helpers used by BOTH the Block
  * Builder Edit Toolkit (edit mode) and the Brightspace Audit Toolkit
@@ -1508,6 +1508,7 @@
     const ui = opts.uiDoc || document;
     let host = null, draft = null, shown = '', hoverDoc = null, hoverEl = null, flashId = null;
     let zone = null, menuOpen = false, taken = [], pending = null;
+    let side = 'left', last = { x: 0, y: 0 };
     const found = new Map();
     const layers = {};
     const say = opts.say || (m => toast(m, ui));
@@ -1807,6 +1808,8 @@
     }
     function onMove(e) {
       if (menuOpen) return;
+      const dx = e.clientX - last.x, dy = e.clientY - last.y;
+      last = { x: e.clientX, y: e.clientY };
       if (!host || !host.getClientRects().length || !context()) { clearHover(); return; }
       const t = e.target;
       if (!t || !t.closest) return;
@@ -1816,10 +1819,12 @@
       const targets = targetsAt(t);
       const el = targets.length ? targets[0].el : null;
       if (el === hoverEl) { hold(); return; }
-      // A short delay before moving the icons, so a slanted path can still reach them.
+      // Switch at once, unless the pointer is heading for the icons: then wait
+      // until it pauses, so a slanted path can reach them.
+      const heading = (side === 'right' ? dx > 0 : dx < 0) && Math.abs(dx) > Math.abs(dy);
+      if (!hoverEl || !heading) { show(targets); return; }
       hold();
-      if (!hoverEl) show(targets);
-      else pending = setTimeout(() => show(targets), 250);
+      pending = setTimeout(() => show(targets), 120);
     }
     function show(targets) {
       clearHover();
@@ -1828,6 +1833,7 @@
       hoverEl = el;
       const doc = el.ownerDocument, m = margin(el);
       if (!m) return;
+      side = m.side;
       const { l, outline } = hoverLayer(doc);
       outline(el);
       let y = m.y;
@@ -1902,7 +1908,7 @@
 
   // ─── EXPORT ───────────────────────────────────────────────────────────
   const API = {
-    version: '1.0.3',
+    version: '1.0.4',
     config: CFG,
 
     // generic
