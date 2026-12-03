@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.3.19
+// @version      10.4.0
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -1151,7 +1151,11 @@
         });
       }
       const firstRow = tbl.querySelector('tr');
-      if (firstRow) {
+      const isRowHeaderTable = !tbl.querySelector('thead') &&
+        [...tbl.querySelectorAll('tr')].every(tr =>
+          tr.firstElementChild?.tagName === 'TH' &&
+          tr.firstElementChild.getAttribute('scope') === 'row');
+      if (firstRow && !isRowHeaderTable) {
         const tds = firstRow.querySelectorAll('td');
         const thsNoScope = firstRow.querySelectorAll('th:not([scope])');
         if (tds.length) {
