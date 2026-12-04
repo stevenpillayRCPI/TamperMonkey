@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.4.0
+// @version      10.4.1
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -1497,6 +1497,50 @@
           }
         });
       }
+    }
+
+    // 18b. A reflection textarea (textarea.reflection-text) with no .reflection /
+    // .prompt-box / .worksheet wrapper never gets Copy / Save / Reset buttons,
+    // because fixes 19 and 20 and the runtime all start from those wrappers.
+    // Wrap the textarea and the heading / paragraphs just above it in
+    // <div class="reflection" data-reflection data-title>. Run Apply again
+    // afterwards so fix 20 can add the button row.
+    {
+      const orphans = [...body.querySelectorAll('textarea.reflection-text')]
+        .filter(t => !t.closest('.reflection, .prompt-box, .worksheet'));
+      orphans.forEach(t => {
+        const host = t.parentElement && t.parentElement.closest('[contenteditable="true"]');
+        if (!host) return;
+        let end = t;
+        while (end.parentNode && end.parentNode !== host) end = end.parentNode;
+        if (end.parentNode !== host) return;
+        let start = end;
+        while (start.previousElementSibling && /^(P|H[1-6]|UL|OL|BLOCKQUOTE)$/.test(start.previousElementSibling.tagName)) start = start.previousElementSibling;
+        const heading = [start, ...(function () { const a = []; let e = start; while (e && e !== end) { e = e.nextElementSibling; if (e) a.push(e); } return a; })()]
+          .find(e => /^H[1-6]$/.test(e.tagName));
+        const title = heading ? heading.textContent.trim() : '';
+        fixes.push({
+          id: fid(), category: 'Structure',
+          label: `Reflection textarea${title ? ` "${title.slice(0, 30)}"` : ''} has no .reflection wrapper → wrap it`,
+          apply: () => {
+            if (!start.parentNode || start.parentNode !== end.parentNode) return;
+            const used = new Set([...body.querySelectorAll('[data-reflection]')].map(b => b.getAttribute('data-reflection')));
+            let i = 1;
+            while (used.has('reflection-' + i)) i++;
+            const wrap = start.ownerDocument.createElement('div');
+            wrap.className = 'reflection';
+            wrap.setAttribute('data-reflection', 'reflection-' + i);
+            if (title) wrap.setAttribute('data-title', title);
+            start.parentNode.insertBefore(wrap, start);
+            let n = start;
+            while (n) {
+              const next = n === end ? null : n.nextSibling;
+              wrap.appendChild(n);
+              n = next;
+            }
+          }
+        });
+      });
     }
 
     // 19. Worksheet / prompt / reflection blocks need a unique data-worksheet /
