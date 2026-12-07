@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.8
+// @version      5.0.9
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -795,12 +795,27 @@
         const stop = uiMountDoc.createElement('button');
         stop.className = 'rcpi-btn danger';
         stop.textContent = 'Stop & Export CSV';
-        stop.addEventListener('click', () => {
+        stop.addEventListener('click', async () => {
           const cur = S.loadAuditSession();
           cur.active = false;
           S.saveAuditSession(cur);
-          const rows = [['Date', 'Where used', 'Image', 'Source URL', 'Basis', 'Attribution line used', 'Changed?', 'Flags', 'Page URL', 'Brightspace URL']];
-          cur.rows.forEach(r => rows.push([r.date, r.whereUsed, r.image, r.sourceUrl, r.basis, r.attribution, r.changed, r.flags || '', r.pageUrl, r.brightspaceUrl || '']));
+          stop.disabled = true;
+          const hasLinkCheck = typeof S.checkSourceLink === 'function';
+          // Link-alive check: one request per unique caption source URL (H5P content URLs are not source links).
+          const urls = hasLinkCheck ? Array.from(new Set(cur.rows.filter(r => r.sourceUrl && r.basis !== '').map(r => r.sourceUrl))) : [];
+          const status = new Map();
+          if (urls.length) S.toast('Checking ' + urls.length + ' source link(s)...', uiMountDoc);
+          let next = 0;
+          const worker = async () => {
+            while (next < urls.length) {
+              const u = urls[next++];
+              try { const res = await S.checkSourceLink(u); status.set(u, res.status + (res.reason ? ' (' + res.reason + ')' : '')); }
+              catch (e) { status.set(u, 'uncertain (check failed)'); }
+            }
+          };
+          await Promise.all([worker(), worker(), worker(), worker()]);
+          const rows = [['Date', 'Where used', 'Image', 'Requires action', 'Source URL', 'Source link status', 'Basis', 'Attribution line used', 'Changed?', 'Flags', 'Page URL', 'Brightspace URL']];
+          cur.rows.forEach(r => rows.push([r.date, r.whereUsed, r.image, r.action || (r.basis === '' ? 'CHECK H5P IMAGE (no caption data)' : ''), r.sourceUrl, status.get(r.sourceUrl) || '', r.basis, r.attribution, r.changed, r.flags || '', r.pageUrl, r.brightspaceUrl || '']));
           S.downloadCsv(rows, 'copyright-audit', uiMountDoc);
           renderCopyrightTab(bodyEl);
         });

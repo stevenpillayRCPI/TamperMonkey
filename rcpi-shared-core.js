@@ -1,6 +1,6 @@
 /* =====================================================================
  * RCPI Toolkit — Shared Core
- * Version: 1.0.4
+ * Version: 1.0.5
  * ---------------------------------------------------------------------
  * Canonical detection rules + generic helpers used by BOTH the Block
  * Builder Edit Toolkit (edit mode) and the Brightspace Audit Toolkit
@@ -1095,7 +1095,7 @@
       const fig = img.closest('figure') || img.closest('.figure-wrapper');
       const capEl = fig && fig.querySelector('figcaption');
       const o = classifyImageOrigin(img);
-      out.push({ date: dateStr, whereUsed, image: filename, sourceUrl: '', basis: o.label, attribution: capEl ? capEl.textContent.trim() : '', changed: o.changed, flags: o.flags.map(f => f.msg).join(' | '), pageUrl, brightspaceUrl });
+      out.push({ date: dateStr, whereUsed, image: filename, sourceUrl: o.sourceUrl || '', action: o.action || '', basis: o.label, attribution: capEl ? capEl.textContent.trim() : '', changed: o.changed, flags: o.flags.map(f => f.msg).join(' | '), pageUrl, brightspaceUrl });
     });
     return out;
   }
@@ -1103,12 +1103,13 @@
   // ─── IMAGE ORIGIN (caption based, read-only) ──────────────────────────
   // Classifies a figure by the lead-in of its licence line (.image-license,
   // falling back to the whole figcaption). The lead-in verbs follow the
-  // copyright checklist: "Image: RCPI" marks RCPI-made work; the other verbs
+  // copyright checklist: "RCPI" (formerly "Image: RCPI") marks RCPI-made work; the other verbs
   // say whether a third-party image was reproduced, cropped or adapted.
   //   kind: skip | rcpi | stock | thirdparty | creator | unrecognised | placeholder | missing | nofigure
   //   sev : skip | ok | info | warn | err
   const ORIGIN_RE = {
-    rcpi: /\bimage:\s*rcpi\b|commissioned\s+by\s+rcpi\b/i,
+    // New credit line is just "RCPI". "Image: RCPI" is still accepted during the transition.
+    rcpi: /^\s*(?:image:\s*)?rcpi\.?\s*$|\bimage:\s*rcpi\b|commissioned\s+by\s+rcpi\b/i,
     stock: /\blicen[cs]ed\s+via\b/i,
     third: /\b(reproduced|cropped|adapted)\s+from\b|\bdetail\s+from\b|\bpanel\s+[a-z0-9]+\s+from\b|\bdata\s+from\b|\breproduced\s+with\s+permission\b|\bcopied\s+under\s+icla\b|\bcreative\s+commons\b|\bcc[\s-]?(by|0)\b|\bpublic\s+domain\b|\bopen\s+government\s+licen[cs]e\b|\bcreated\s+with\s+biorender\b|\blicen[cs]ed\s+under\b|©/i,
     creator: /\b(image|photo)\s*:/i,
@@ -1124,14 +1125,14 @@
   function _norm(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
 
   function classifyImageOrigin(img) {
-    const out = { kind: 'missing', label: 'No source line', sev: 'err', text: '', changed: '', flags: [] };
+    const out = { kind: 'missing', label: 'No source line', sev: 'err', text: '', changed: '', flags: [], sourceUrl: '', action: '' };
     if (!img) return out;
     const fig = img.closest('figure') || img.closest('.figure-wrapper');
     const decorative = img.classList.contains('decorative')
       || !!(fig && fig.classList && fig.classList.contains('decorative'))
       || img.getAttribute('alt') === '';
-    if (decorative) { out.kind = 'skip'; out.label = 'Decorative'; out.sev = 'skip'; return out; }
-    if (!fig) { out.kind = 'nofigure'; out.label = 'No figure or caption'; out.sev = 'err'; return out; }
+    if (decorative) { out.kind = 'skip'; out.label = 'Decorative'; out.sev = 'skip'; out.action = requiredAction(out); return out; }
+    if (!fig) { out.kind = 'nofigure'; out.label = 'No figure or caption'; out.sev = 'err'; out.action = requiredAction(out); return out; }
 
     const cap = fig.querySelector('figcaption');
     const lic = cap && cap.querySelector('.image-license');
@@ -1140,6 +1141,7 @@
     const hasLicSpan = !!lic;
     const text = (hasLicSpan && !ORIGIN_RE.placeholder.test(licText)) ? licText : capText;
     out.text = text;
+    out.sourceUrl = captionSourceUrl(lic || cap);
 
     if (hasLicSpan && ORIGIN_RE.placeholder.test(licText)) {
       out.kind = 'placeholder'; out.label = 'Placeholder'; out.sev = 'err';
@@ -1166,8 +1168,55 @@
     if (ORIGIN_RE.courtesy.test(text)) out.flags.push({ sev: 'warn', msg: '"Courtesy of" implies permission was granted. Use it only if it was; otherwise use "Reproduced from:".' });
     if (ORIGIN_RE.alters.test(text) && ORIGIN_RE.nd.test(text)) out.flags.push({ sev: 'err', msg: 'Altered image under an ND licence ("Adapted from", "Cropped from", "Detail from" or "Panel from"). ND allows the whole image, unchanged, only.' });
     if (ORIGIN_RE.cc.test(text) && !ORIGIN_RE.ccVersion.test(text)) out.flags.push({ sev: 'info', msg: 'CC licence without a version number. State the version shown on the item.' });
-    if (fig.getAttribute('data-origin') === 'rcpi' && out.kind !== 'rcpi') out.flags.push({ sev: 'warn', msg: 'Figure is marked data-origin="rcpi" but the caption does not say "Image: RCPI".' });
+    if (fig.getAttribute('data-origin') === 'rcpi' && out.kind !== 'rcpi') out.flags.push({ sev: 'warn', msg: 'Figure is marked data-origin="rcpi" but the caption does not say "RCPI".' });
+    out.action = requiredAction(out);
     return out;
+  }
+
+  // First http(s) link in the caption that is not a licence deed; falls back to
+  // the licence link if that is the only one. Empty string if no link.
+  function captionSourceUrl(root) {
+    if (!root || !root.querySelectorAll) return '';
+    const hrefs = Array.from(root.querySelectorAll('a[href]')).map(a => (a.getAttribute('href') || '').trim()).filter(h => /^https?:\/\//i.test(h));
+    const isLic = h => /creativecommons\.org\/(licenses|publicdomain)|nationalarchives\.gov\.uk\/doc\/open-government-licence/i.test(h);
+    return hrefs.find(h => !isLic(h)) || hrefs[0] || '';
+  }
+
+  // Next step per the copyright checklist, from the classification. Heuristic:
+  // it reads the caption wording only, so treat it as a triage hint.
+  //   STOP | PERMISSION NEEDED | FIND AND CHECK ORIGINAL SOURCE | ICLA CHECKS | LOG | NO LOG NEEDED | ADD SOURCE LINE
+  function requiredAction(o) {
+    if (!o) return '';
+    if (o.flags && o.flags.some(f => f.sev === 'err' && /\bND licence\b/.test(f.msg))) return 'STOP (ND licence: use the image unchanged or replace it)';
+    switch (o.kind) {
+      case 'skip': return 'NONE (decorative)';
+      case 'rcpi': return 'NO LOG NEEDED (if staff-made or assignment clause in place)';
+      case 'stock': return 'NO LOG NEEDED (stock library terms; log is per project)';
+      case 'placeholder': case 'missing': case 'nofigure': return 'ADD SOURCE LINE';
+      case 'creator': case 'unrecognised': return 'FIND AND CHECK ORIGINAL SOURCE';
+      case 'thirdparty': {
+        const t = o.text || '';
+        if (/\bcreative\s+commons\b|\bcc[\s-]?(by|0)\b|\bpublic\s+domain\b|\bopen\s+government\s+licen[cs]e\b|\bcopied\s+under\s+icla\b|\bbiorender\b|\blicen[cs]ed\s+under\b/i.test(t)) return 'LOG (check licence version and terms)';
+        if (/©|\bwith\s+permission\b/i.test(t)) return 'FIND AND CHECK ORIGINAL SOURCE (permission may be needed)';
+        return 'ICLA CHECKS';
+      }
+      default: return '';
+    }
+  }
+
+  // Is a caption source link alive? Returns { status: 'ok'|'broken'|'uncertain'|'unchecked', reason }.
+  async function checkSourceLink(url) {
+    if (!url) return { status: '', reason: '' };
+    if (!isProbableUrl(url)) return { status: 'unchecked', reason: 'not a checkable URL' };
+    if (isDomainIgnored(url)) return { status: 'unchecked', reason: 'domain on ignore list' };
+    const r = await probeWithRetry(url);
+    let klass = classifyStatus(r.status, r.errored), reason = '';
+    if (klass === 'ok') {
+      const soft = looksSoftBroken(url, r.ctype, r.body);
+      if (soft) { klass = 'broken'; reason = soft; }
+    } else if (klass === 'broken') reason = r.errored ? 'unreachable' : 'HTTP ' + r.status;
+    else reason = 'HTTP ' + r.status;
+    return { status: klass, reason };
   }
 
   // ─── DOCKED SIDEBAR SHELL FACTORY ─────────────────────────────────────
@@ -1908,7 +1957,7 @@
 
   // ─── EXPORT ───────────────────────────────────────────────────────────
   const API = {
-    version: '1.0.4',
+    version: '1.0.5',
     config: CFG,
 
     // generic
@@ -1936,7 +1985,7 @@
     crossrefQueryCached, fmtCrossref, scoreBand, ncbiSummary,
 
     // copyright / h5p
-    collectImagesDeep, findImagePathsInH5PJson, scanH5PIframeForCopyright, scanImagesForCopyright,
+    collectImagesDeep, findImagePathsInH5PJson, scanH5PIframeForCopyright, scanImagesForCopyright, requiredAction, checkSourceLink,
     classifyImageOrigin,
 
     // ui

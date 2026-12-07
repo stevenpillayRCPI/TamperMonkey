@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.4.1
+// @version      10.4.3
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -3343,10 +3343,10 @@
   const KEEP_ALL_MENUS = ['bb-table-menu', 'bb-link-menu', 'bb-reveal-menu', 'bb-iframe-menu',
     'bb-youtube-menu', 'bb-pdf-embed-menu', 'bb-animated-icon-menu'];
   const KEEP_IN_MENU = {
-    'bb-image-menu': /wrap in figure|decorative|content image|add caption|transcript accordion|set alt text/i,
+    'bb-image-menu': /wrap in figure|decorative|content image|add caption|transcript accordion|set alt|replace image url/i,
     'bb-card-menu': /change icon|icon header|animated icon/i,
     'bb-component-menu': /swap to|convert to/i,
-    'bb-row-menu': null,
+    'bb-row-menu': /split row/i,
   };
 
   // New row and Component, side by side at the top of a menu.
@@ -3411,6 +3411,7 @@
       own.forEach(n => {
         const text = n.textContent.trim();
         if (id === 'bb-card-menu' && (n.matches('.bb-chip-row') || text === 'Card style')) keep.push(n);
+        else if (id === 'bb-row-menu' && (n.matches('.bb-chip-row') || text === 'Row colour')) keep.push(n);
         else if (n.matches('button') && re && re.test(text)) keep.push(n);
         else more.push(n);
       });
@@ -3501,7 +3502,7 @@
 
     // "Edit parent" opens the menu of the next structural level up.
     const parent = [];
-    for (let a = ctx.n.parentElement; a && a !== tinyDoc.body; a = a.parentElement) {
+    for (let a = (id === 'bb-image-menu' || id === 'bb-row-menu') ? null : ctx.n.parentElement; a && a !== tinyDoc.body; a = a.parentElement) {
       const lv = parentLevelOf(a);
       if (!lv || lv.el === el || lv.el.contains(el) === false) continue;
       parent.push(make(`Edit parent (${lv.label.toLowerCase()})`, () => {
@@ -3511,15 +3512,16 @@
       break;
     }
 
+    if (id !== 'bb-component-menu' && spaceEntry.length) { more.push(...space); spaceEntry.length = 0; }
     const moreEntry = more.some(n => n.matches('button, .bb-chip-row') || n.querySelector('button')) ? [makeFlyEntry('More', more)] : [];
     menu.appendChild(pair.wrap);
     // Groups run from the clicked thing outward; delete goes to the red group.
-    [['Change this', [...change, ...keep]], ['Add', [...adds, ...spaceEntry]], ['Copy', dup], ['Elsewhere', [...parent, ...moreEntry]]]
+    [['Change this', [...change, ...keep]], ['More', moreEntry], ['Add', [...adds, ...spaceEntry]], ['Copy', dup], ['Elsewhere', parent]]
       .filter(([, nodes]) => nodes.length)
       .forEach(([title, nodes]) => {
         const line = document.createElement('div');
         line.className = 'bb-ctx-div';
-        menu.append(line, head(title), ...nodes);
+        menu.append(line, ...nodes);
       });
     del.forEach(n => menu.appendChild(n));
   }
@@ -7418,7 +7420,7 @@ function addParagraphToRow(rowEl) {
       if (!st.hasCaption) add('Add caption', () => imageAddCaption(imgEl));
     }
 
-    // Copyright: mark / clear an RCPI-made image (writes "Image: RCPI" into the
+    // Copyright: mark / clear an RCPI-made image (writes "RCPI" into the
     // licence line). Only for content images in a figure. Use only where RCPI
     // owns the image (staff-made, or assignment clause in place).
     if (st.figure && !st.isDecorative) {
@@ -7427,7 +7429,7 @@ function addParagraphToRow(rowEl) {
       sepC.textContent = 'Copyright';
       menu.appendChild(sepC);
       if (isRcpiMarked(st.figure)) add('Clear RCPI-made mark', () => imageSetRcpiMade(imgEl, false));
-      else add('Mark as RCPI-made (Image: RCPI)', () => imageSetRcpiMade(imgEl, true));
+      else add('Mark as RCPI-made (RCPI)', () => imageSetRcpiMade(imgEl, true));
     }
 
     // Reverse image search (Google Lens by image URL) — only useful if the
@@ -7687,7 +7689,7 @@ function addParagraphToRow(rowEl) {
     finishImage(didWrite, 'Caption added');
   }
 
-  // RCPI-made marker. The licence line text "Image: RCPI" is what learners and
+  // RCPI-made marker. The licence line text "RCPI" (older pages: "Image: RCPI") is what learners and
   // the Audit Toolkit read; data-origin="rcpi" on the figure is a backup flag
   // (TinyMCE may strip it, which is harmless).
   function isRcpiMarked(figure) {
@@ -7695,7 +7697,7 @@ function addParagraphToRow(rowEl) {
     const cap = figure.querySelector('figcaption');
     const lic = cap && cap.querySelector('.image-license');
     const t = ((lic ? lic.textContent : (cap ? cap.textContent : '')) || '').replace(/\s+/g, ' ').trim();
-    return /\bimage:\s*rcpi\b/i.test(t);
+    return /^(?:image:\s*)?rcpi\.?$/i.test(t) || /\bimage:\s*rcpi\b/i.test(t);
   }
 
   function imageSetRcpiMade(imgEl, mark) {
@@ -7705,7 +7707,7 @@ function addParagraphToRow(rowEl) {
       const lic0 = fig0 && fig0.querySelector('figcaption .image-license');
       const cur = ((lic0 && lic0.textContent) || '').replace(/\s+/g, ' ').trim();
       if (cur && !/^licen[cs]e\s*\/\s*attribution$/i.test(cur) && !isRcpiMarked(fig0)
-          && !window.confirm('Replace the existing licence line:\n\n"' + cur.slice(0, 120) + '"\n\nwith "Image: RCPI"? Only do this if RCPI owns the image (staff-made, or an assignment clause is in place).')) return;
+          && !window.confirm('Replace the existing licence line:\n\n"' + cur.slice(0, 120) + '"\n\nwith "RCPI"? Only do this if RCPI owns the image (staff-made, or an assignment clause is in place).')) return;
     }
     const didWrite = tinyWrite(() => {
       const figure = imgEl.closest('figure');
@@ -7731,7 +7733,7 @@ function addParagraphToRow(rowEl) {
         host.appendChild(lic);
       }
       if (mark) {
-        lic.textContent = 'Image: RCPI';
+        lic.textContent = 'RCPI';
         figure.setAttribute('data-origin', 'rcpi');
       } else {
         lic.textContent = 'License / attribution ';
@@ -8168,7 +8170,7 @@ function addParagraphToRow(rowEl) {
         position: fixed; z-index: 2000001;
         background: #fff; border: 1px solid #cdd5dc; border-radius: 6px;
         box-shadow: 0 4px 16px rgba(0,0,0,.18);
-        padding: 4px; min-width: 230px; max-height: 70vh; overflow-y: auto;
+        padding: 4px; min-width: 230px; max-height: 85vh; overflow-y: auto;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       }
       #bb-col-menu .bb-col-menu-title, .bb-ctx-menu .bb-ctx-title {
@@ -8210,7 +8212,7 @@ function addParagraphToRow(rowEl) {
 
       /* Menu design: breadcrumb, chips, icons, groups, danger zone */
       .bb-ctx-menu { min-width: 300px; padding: 6px; border-radius: 10px; box-shadow: 0 8px 28px rgba(16,24,40,.2); }
-      .bb-ctx-menu button { gap: 10px; padding: 9px 10px; border-radius: 6px; }
+      .bb-ctx-menu button { gap: 10px; padding: 7px 10px; border-radius: 6px; }
       .bb-ctx-menu .bb-ico { flex: 0 0 18px; width: 18px; height: 18px; color: #002d72; display: inline-flex; align-items: center; justify-content: center; }
       .bb-ctx-menu .bb-ico-empty { color: transparent; }
       .bb-ctx-menu button:hover .bb-ico { color: #fff; }
