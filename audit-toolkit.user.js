@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.11
+// @version      5.1.0
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -784,7 +784,9 @@
               ? `${session.rows.length} row(s) from a previous session are stored but not exported.`
               : `Not recording. Start, then browse the course pages you want audited.`)}
       </p>
-      <div class="rcpi-tab-toolbar" data-actions></div>`;
+      <div class="rcpi-tab-toolbar" data-actions></div>
+      <div data-issues></div>`;
+    renderIssues(bodyEl.querySelector('[data-issues]'));
     const actions = bodyEl.querySelector('[data-actions]');
     try { renderOriginSummary(bodyEl.querySelector('[data-origin-summary]')); } catch (e) { console.error('[rcpi-audit] origin summary failed', e); }
 
@@ -814,8 +816,9 @@
             }
           };
           await Promise.all([worker(), worker(), worker(), worker()]);
-          const rows = [['Date', 'Where used', 'Image', 'Requires action', 'Source URL', 'Source link status', 'Basis', 'Attribution line used', 'Changed?', 'Flags', 'Page URL', 'Brightspace URL']];
-          cur.rows.forEach(r => rows.push([r.date, r.whereUsed, r.image, r.action || (r.basis === '' ? 'CHECK H5P IMAGE (no caption data)' : ''), r.sourceUrl, status.get(r.sourceUrl) || '', r.basis, r.attribution, r.changed, r.flags || '', r.pageUrl, r.brightspaceUrl || '']));
+          const rows = [['Date', 'Where used', 'Image', 'Requires action', 'Source URL', 'Source link status', 'Basis', 'Attribution line used', 'Changed?', 'Flags', 'Page URL', 'Brightspace URL', 'Status', 'Page key', 'Occurrence']];
+          const issueStore = S.loadIssues ? S.loadIssues() : {};
+          cur.rows.forEach(r => rows.push([r.date, r.whereUsed, r.image, r.action || (r.basis === '' ? 'CHECK H5P IMAGE (no caption data)' : ''), r.sourceUrl, status.get(r.sourceUrl) || '', r.basis, r.attribution, r.changed, r.flags || '', r.pageUrl, r.brightspaceUrl || '', issueStatusLabel(issueStore, r), r.pageKey || S.topicKeyFromViewUrl(r.brightspaceUrl) || '', r.occ || 0]));
           S.downloadCsv(rows, 'copyright-audit', uiMountDoc);
           renderCopyrightTab(bodyEl);
         });
@@ -840,11 +843,158 @@
     draw();
   }
 
+
+  // ─── COPYRIGHT ISSUES: tracking, highlight, CSV import ──────────────────
+  // Needs RCPIShared >= 1.1.0. Issues are stored per image; each page load
+  // re-reads this page's stored issues and resolves or reopens them.
+  const HL_ATTR = 'data-rcpi-issue';
+  let lastScan = new Map();
+  let issuesHost = null;
+  let issueFilter = 'open';
+  const hlOn = () => { try { return localStorage.getItem('rcpi-issue-highlight') !== '0'; } catch (e) { return true; } };
+
+  function issuePage() {
+    const url = S.getBrightspaceUrl();
+    const key = S.topicKeyFromViewUrl(url);
+    if (!key) return null;
+    const h1 = document.querySelector('h1');
+    return { key, url, title: ((h1 && h1.textContent) || document.title || '').replace(/\s+/g, ' ').trim() };
+  }
+  function issueStatusLabel(store, r) {
+    const key = r.pageKey || S.topicKeyFromViewUrl(r.brightspaceUrl);
+    const i = key && store[key + '|' + r.image + '|' + (r.occ || 0)];
+    return i ? (i.status === 'resolved' ? 'Resolved' : 'Open') : '';
+  }
+  function syncIssues(record) {
+    if (typeof S.scanPageIssues !== 'function') return;
+    const page = issuePage();
+    if (!page) return;
+    const scan = S.scanPageIssues(page.key);
+    lastScan = new Map(scan.map(s => [s.id, s.img]));
+    const store = S.loadIssues();
+    if (S.syncPageIssues(store, page, scan, { record: !!record })) S.saveIssues(store);
+    applyIssueHighlights(store);
+    refreshIssues();
+  }
+  function refreshIssues() { if (issuesHost && issuesHost.isConnected) renderIssues(issuesHost); }
+  function addH5pIssue(f, brightspaceUrl) {
+    const key = S.topicKeyFromViewUrl(brightspaceUrl);
+    if (!key) return;
+    const store = S.loadIssues();
+    const id = key + '|' + f.filename + '|0';
+    if (store[id]) return;
+    store[id] = { id, key, url: brightspaceUrl, pageTitle: (document.title || '').trim() + (f.title ? ' (H5P: ' + f.title + ')' : ' (H5P)'), file: f.filename, occ: 0, kind: 'h5p', label: 'H5P image',
+      action: 'CHECK H5P IMAGE (no caption data)', flags: '', text: '', sourceUrl: f.sourceHint || '', sig: '', status: 'open', first: Date.now(), checked: Date.now(), h5p: true };
+    S.saveIssues(store);
+    refreshIssues();
+  }
+  function applyIssueHighlights(store) {
+    S.collectImagesDeep(document).forEach(img => { const h = img.closest('figure') || img; h.removeAttribute(HL_ATTR); });
+    if (!hlOn()) return;
+    const page = issuePage();
+    if (!page) return;
+    Object.values(store || S.loadIssues()).forEach(i => {
+      if (i.key !== page.key || i.status !== 'open') return;
+      const img = lastScan.get(i.id);
+      if (!img || !img.isConnected) return;
+      const doc = img.ownerDocument;
+      if (!doc.getElementById('rcpi-issue-css')) {
+        const st = doc.createElement('style');
+        st.id = 'rcpi-issue-css';
+        st.textContent = '[' + HL_ATTR + ']{outline:3px dashed #b02a37 !important;outline-offset:3px;}';
+        (doc.head || doc.documentElement).appendChild(st);
+      }
+      (img.closest('figure') || img).setAttribute(HL_ATTR, '1');
+    });
+  }
+
+  function renderIssues(host) {
+    issuesHost = host;
+    if (typeof S.loadIssues !== 'function') { host.innerHTML = '<p class="rcpi-empty">Issue tracking needs the shared core 1.1.0 or later. Reload after the core updates.</p>'; return; }
+    const esc = S.escapeHtml;
+    const store = S.loadIssues();
+    const all = Object.values(store);
+    const open = all.filter(i => i.status === 'open').length;
+    const cur = issuePage();
+    const groups = new Map();
+    all.filter(i => issueFilter === 'all' || i.status === issueFilter).forEach(i => { if (!groups.has(i.key)) groups.set(i.key, []); groups.get(i.key).push(i); });
+    const order = [...groups.keys()].sort((x, y) => (cur && x === cur.key ? -1 : cur && y === cur.key ? 1 : 0));
+    host.innerHTML = `
+      <div class="rcpi-sec-title">Copyright issues (${open} open, ${all.length - open} resolved)</div>
+      <p class="rcpi-muted" style="margin:0 0 6px">Re-checked each time you open a page. Fixed images resolve on their own; third party and H5P items need Resolve by hand once logged or checked.</p>
+      <div class="rcpi-tab-toolbar">
+        <select class="rcpi-textarea" style="width:auto;font:12px sans-serif" data-ifilter>
+          <option value="open">Open</option><option value="resolved">Resolved</option><option value="all">All</option>
+        </select>
+        <label class="rcpi-set-row" style="margin:0"><input type="checkbox" data-hl> Highlight open issues on this page</label>
+        <button class="rcpi-btn sec" data-import>Import CSV</button>
+        <button class="rcpi-btn sec" data-clear-issues>Clear issues</button>
+        <input type="file" accept=".csv,text/csv" data-file style="display:none">
+      </div>
+      <div class="rcpi-list" data-igroups></div>`;
+    host.querySelector('[data-ifilter]').value = issueFilter;
+    const cb = host.querySelector('[data-hl]');
+    cb.checked = hlOn();
+    const gEl = host.querySelector('[data-igroups]');
+    if (!order.length) gEl.innerHTML = '<div class="rcpi-empty">' + (all.length ? 'Nothing in this view.' : 'No issues stored. Start recording and browse pages, or import a CSV.') + '</div>';
+    order.forEach(key => {
+      const list = groups.get(key);
+      const here = cur && cur.key === key;
+      const nOpen = list.filter(i => i.status === 'open').length;
+      const g = uiMountDoc.createElement('div');
+      g.innerHTML = `<div class="rcpi-row"><div class="rcpi-row-main"><span class="rcpi-cat">${here ? 'This page' : 'Page'}</span><span class="rcpi-msg"><b>${esc((list[0].pageTitle || key).slice(0, 70))}</b> | ${nOpen} open of ${list.length}</span></div>${here ? '' : `<button class="rcpi-btn sec" data-act="open" data-url="${esc(list[0].url || '')}">Open page</button>`}</div>`;
+      list.forEach(i => {
+        const r = uiMountDoc.createElement('div');
+        r.className = 'rcpi-row rcpi-sev-' + (i.status === 'open' ? 'warn' : 'info');
+        const canShow = here && lastScan.has(i.id);
+        r.innerHTML = `<div class="rcpi-row-main"><span class="rcpi-cat">${esc(i.status === 'open' ? (i.label || 'Issue') : 'Resolved' + (i.note ? ': ' + i.note : ''))}</span><span class="rcpi-msg">${esc(i.file)}${i.action ? ' | ' + esc(i.action) : ''}${i.flags ? ' | ' + esc(i.flags.slice(0, 120)) : ''}</span></div>
+          <div>${canShow ? `<button class="rcpi-btn sec" data-act="show" data-id="${esc(i.id)}">Show on page</button> ` : ''}<button class="rcpi-btn sec" data-act="${i.status === 'open' ? 'resolve' : 'reopen'}" data-id="${esc(i.id)}">${i.status === 'open' ? 'Resolve' : 'Reopen'}</button></div>`;
+        g.appendChild(r);
+      });
+      gEl.appendChild(g);
+    });
+    host.querySelector('[data-ifilter]').addEventListener('change', e => { issueFilter = e.target.value; renderIssues(host); });
+    cb.addEventListener('change', () => { try { localStorage.setItem('rcpi-issue-highlight', cb.checked ? '1' : '0'); } catch (e) {} applyIssueHighlights(); });
+    host.querySelector('[data-clear-issues]').addEventListener('click', () => {
+      if (!uiMountDoc.defaultView.confirm('Clear all ' + all.length + ' stored issues? Export a CSV first if you need them.')) return;
+      S.saveIssues({}); applyIssueHighlights({}); renderIssues(host);
+    });
+    const file = host.querySelector('[data-file]');
+    host.querySelector('[data-import]').addEventListener('click', () => file.click());
+    file.addEventListener('change', () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      const rd = new FileReader();
+      rd.onload = () => {
+        const sess = S.loadAuditSession(), st = S.loadIssues();
+        const res = S.importAuditCsv(String(rd.result || ''), st, sess);
+        if (res.error) { S.toast('Import failed: ' + res.error, uiMountDoc); return; }
+        S.saveIssues(st); S.saveAuditSession(sess);
+        S.toast('Imported ' + res.added + ' new issue(s), ' + res.rows + ' row(s)' + (res.skipped ? ', ' + res.skipped + ' skipped' : ''), uiMountDoc);
+        syncIssues(false);
+      };
+      rd.readAsText(f);
+    });
+    gEl.addEventListener('click', e => {
+      const b = e.target.closest('[data-act]');
+      if (!b) return;
+      const act = b.getAttribute('data-act'), id = b.getAttribute('data-id');
+      if (act === 'open') { window.open(b.getAttribute('data-url'), '_blank'); return; }
+      if (act === 'show') { const img = lastScan.get(id); if (img) locate(img, 'Issue: ' + ((S.loadIssues()[id] || {}).action || ''), 'warn'); return; }
+      const st = S.loadIssues(), i = st[id];
+      if (!i) return;
+      if (act === 'resolve') Object.assign(i, { status: 'resolved', manual: true, resolvedAt: Date.now(), note: 'Resolved by hand' });
+      else Object.assign(i, { status: 'open', manual: false, resolvedAt: 0, note: '' });
+      S.saveIssues(st); applyIssueHighlights(st); renderIssues(host);
+    });
+  }
+
   function appendThisPage() {
     const session = S.loadAuditSession();
     if (!session.active) return;
-    const seen = new Set(session.rows.map(r => r.pageUrl + '||' + r.image));
-    const fresh = S.scanImagesForCopyright().filter(r => !seen.has(r.pageUrl + '||' + r.image));
+    syncIssues(true);
+    const seen = new Set(session.rows.map(r => r.pageUrl + '||' + r.image + '||' + (r.occ || 0)));
+    const fresh = S.scanImagesForCopyright().filter(r => !seen.has(r.pageUrl + '||' + r.image + '||' + (r.occ || 0)));
     session.rows = session.rows.concat(fresh);
     S.saveAuditSession(session);
 
@@ -864,7 +1014,8 @@
       found.forEach(f => {
         if (seen2.has(pageUrl + '||' + f.filename)) return;
         seen2.add(pageUrl + '||' + f.filename);
-        cur.rows.push({ date: dateStr, whereUsed: (document.title || location.pathname) + (f.title ? ` (H5P: ${f.title})` : ' (H5P)'), image: f.filename, sourceUrl: f.sourceHint || '', basis: '', attribution: '', changed: '', pageUrl, brightspaceUrl });
+        cur.rows.push({ date: dateStr, whereUsed: (document.title || location.pathname) + (f.title ? ` (H5P: ${f.title})` : ' (H5P)'), image: f.filename, sourceUrl: f.sourceHint || '', basis: '', attribution: '', changed: '', pageUrl, brightspaceUrl, pageKey: S.topicKeyFromViewUrl(brightspaceUrl) || '', occ: 0 });
+        addH5pIssue(f, brightspaceUrl);
       });
       S.saveAuditSession(cur);
       updateFabBadge();
@@ -1054,9 +1205,12 @@
         applyOriginBadges();
         startBadgeTimer();
         appendThisPage(); // no-op if recording session isn't active
+        syncIssues(false);
         updateFabBadge();
       } catch (e) {}
     }, 1000);
+    // Lazy content and frames: check again once the page has settled.
+    setTimeout(() => { try { syncIssues(S.loadAuditSession().active); } catch (e) {} }, 6000);
 
     if (keydownHandler) uiMountDoc.removeEventListener('keydown', keydownHandler);
     keydownHandler = (e) => {

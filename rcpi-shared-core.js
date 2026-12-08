@@ -1,6 +1,6 @@
 /* =====================================================================
  * RCPI Toolkit — Shared Core
- * Version: 1.0.7
+ * Version: 1.1.0
  * ---------------------------------------------------------------------
  * Canonical detection rules + generic helpers used by BOTH the Block
  * Builder Edit Toolkit (edit mode) and the Brightspace Audit Toolkit
@@ -259,6 +259,134 @@
     } catch { return { active: false, rows: [] }; }
   }
   function saveAuditSession(s) { _GMset(COPYRIGHT_SESSION_KEY, JSON.stringify(s)); }
+
+
+  // ─── COPYRIGHT ISSUES (recorded, tracked, re-checked on every page load) ─
+  // One issue per image that needs attention, keyed pageKey|file|occurrence.
+  // Stored in script storage; the CSV export is the backup and can be imported.
+  // Status is re-derived from the live page: an issue resolves when the image
+  // is now clean or decorative, or no longer on the page, and reopens if it
+  // breaks again. Issues resolved by hand stay resolved until the image's
+  // classification changes. Needs RCPIShared >= 1.1.0.
+  const ISSUES_KEY = 'rcpi-copyright-issues-v1';
+  function loadIssues() {
+    try { const p = JSON.parse(_GMget(ISSUES_KEY, '{}')); return (p && typeof p === 'object' && !Array.isArray(p)) ? p : {}; }
+    catch { return {}; }
+  }
+  function saveIssues(m) { _GMset(ISSUES_KEY, JSON.stringify(m)); }
+  function imageFileName(img) { const src = img.getAttribute('src') || ''; return (src.split('/').pop() || src).split('?')[0]; }
+  function issueNeedsAttention(o) { return o.sev === 'err' || o.sev === 'warn' || o.flags.length > 0; }
+  function issueSig(r) { return [r.kind, r.action, r.flags].join('|'); }
+
+  // Every content image on the open page, classified. Decorative images are
+  // included (attention false) so that fixing one resolves its issue.
+  function scanPageIssues(pageKey) {
+    const occs = {};
+    return collectImagesDeep(document)
+      .filter(img => !(img.closest && img.closest('#rcpi-audit-panel, #rcpi-audit-minbar')))
+      .map(img => {
+        const file = imageFileName(img);
+        const occ = occs[file] = (occs[file] == null ? 0 : occs[file] + 1);
+        const o = classifyImageOrigin(img);
+        return { id: pageKey + '|' + file + '|' + occ, file, occ, img, o, attention: issueNeedsAttention(o) };
+      });
+  }
+
+  // Applies one page scan to the store. opts.record: add new issues (recording
+  // is on). Returns true when the store changed and should be saved.
+  function syncPageIssues(store, page, scan, opts) {
+    const now = Date.now();
+    const seen = new Set();
+    let changed = false;
+    scan.forEach(it => {
+      seen.add(it.id);
+      const ex = store[it.id];
+      const rec = { file: it.file, occ: it.occ, kind: it.o.kind, label: it.o.label, action: it.o.action || '',
+        flags: it.o.flags.map(f => f.msg).join(' | '), text: it.o.text || '', sourceUrl: it.o.sourceUrl || '' };
+      rec.sig = issueSig(rec);
+      if (it.attention) {
+        if (!ex) {
+          if (opts && opts.record) {
+            store[it.id] = Object.assign({ id: it.id, key: page.key, url: page.url, pageTitle: page.title, status: 'open', first: now, checked: now }, rec);
+            changed = true;
+          }
+        } else {
+          const reopen = ex.status === 'resolved' && (!ex.manual || (ex.sig && ex.sig !== rec.sig));
+          Object.assign(ex, rec, { url: page.url || ex.url, pageTitle: page.title || ex.pageTitle, checked: now });
+          if (reopen) Object.assign(ex, { status: 'open', manual: false, resolvedAt: 0, note: '' });
+          changed = true;
+        }
+      } else if (ex && ex.status === 'open' && !ex.h5p) {
+        Object.assign(ex, rec, { status: 'resolved', manual: false, resolvedAt: now, checked: now, note: it.o.kind === 'skip' ? 'Marked decorative' : 'Fixed' });
+        changed = true;
+      }
+    });
+    if (scan.length) {
+      Object.keys(store).forEach(id => {
+        const ex = store[id];
+        if (ex.key !== page.key || ex.h5p || ex.status !== 'open' || seen.has(id)) return;
+        Object.assign(ex, { status: 'resolved', manual: false, resolvedAt: now, checked: now, note: 'Image no longer on page' });
+        changed = true;
+      });
+    }
+    return changed;
+  }
+
+  // Minimal CSV reader (quoted fields, doubled quotes, CRLF).
+  function parseCsv(text) {
+    const rows = []; let row = [], f = '', q = false;
+    const t = String(text || '').replace(/^﻿/, '');
+    for (let i = 0; i < t.length; i++) {
+      const c = t[i];
+      if (q) {
+        if (c === '"') { if (t[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c;
+      } else if (c === '"') q = true;
+      else if (c === ',') { row.push(f); f = ''; }
+      else if (c === '\n' || c === '\r') { if (c === '\r' && t[i + 1] === '\n') i++; row.push(f); f = ''; rows.push(row); row = []; }
+      else f += c;
+    }
+    if (f !== '' || row.length) { row.push(f); rows.push(row); }
+    return rows.filter(r => r.some(c => String(c).trim() !== ''));
+  }
+
+  // Restores audit rows and issues from an exported CSV. Issues already in the
+  // store keep their current status. Returns { rows, added, skipped }.
+  function importAuditCsv(text, store, session) {
+    const grid = parseCsv(text);
+    if (grid.length < 2) return { rows: 0, added: 0, skipped: 0, error: 'No data rows found' };
+    const head = grid[0].map(h => String(h).trim().toLowerCase());
+    const col = name => head.indexOf(name);
+    const idx = { date: col('date'), where: col('where used'), image: col('image'), action: col('requires action'), url: col('source url'), basis: col('basis'),
+      attr: col('attribution line used'), changed: col('changed?'), flags: col('flags'), page: col('page url'), bs: col('brightspace url'),
+      status: col('status'), key: col('page key'), occ: col('occurrence') };
+    if (idx.image < 0 || (idx.page < 0 && idx.bs < 0)) return { rows: 0, added: 0, skipped: 0, error: 'Not an RCPI copyright audit CSV (no Image / Page URL columns)' };
+    const g = (r, i) => (i >= 0 && r[i] != null) ? String(r[i]).trim() : '';
+    const seen = new Set(session.rows.map(r => (r.pageUrl || '') + '||' + r.image + '||' + (r.occ || 0)));
+    let rows = 0, added = 0, skipped = 0;
+    grid.slice(1).forEach(r => {
+      const image = g(r, idx.image);
+      if (!image) { skipped++; return; }
+      const bs = g(r, idx.bs), pageUrl = g(r, idx.page) || bs;
+      const key = g(r, idx.key) || topicKeyFromViewUrl(bs) || topicKeyFromViewUrl(pageUrl) || '';
+      const occ = parseInt(g(r, idx.occ), 10) || 0;
+      const row = { date: g(r, idx.date), whereUsed: g(r, idx.where), image, sourceUrl: g(r, idx.url), action: g(r, idx.action), basis: g(r, idx.basis),
+        attribution: g(r, idx.attr), changed: g(r, idx.changed), flags: g(r, idx.flags), pageUrl, brightspaceUrl: bs, pageKey: key, occ };
+      const rk = pageUrl + '||' + image + '||' + occ;
+      if (!seen.has(rk)) { seen.add(rk); session.rows.push(row); rows++; }
+      if (!key) { skipped++; return; }
+      const id = key + '|' + image + '|' + occ;
+      if (store[id]) return;
+      const status = g(r, idx.status).toLowerCase();
+      const act = row.action || (row.basis === '' ? 'CHECK H5P IMAGE (no caption data)' : '');
+      const needs = status ? status === 'open' || status === 'resolved' : (act && !/^(NONE|NO LOG NEEDED)/i.test(act));
+      if (!needs) return;
+      const rec = { file: image, occ, kind: '', label: row.basis, action: act, flags: row.flags, text: row.attribution, sourceUrl: row.sourceUrl };
+      store[id] = Object.assign({ id, key, url: bs || pageUrl, pageTitle: row.whereUsed, status: status === 'resolved' ? 'resolved' : 'open', manual: status === 'resolved',
+        first: Date.now(), checked: 0, h5p: row.basis === '', sig: '' }, rec);
+      added++;
+    });
+    return { rows, added, skipped };
+  }
 
   // ─── LINK TRACKING-PARAM STRIP (detection half; write is Edit-side) ────
   const TRACKING_PARAMS = [
@@ -1089,13 +1217,16 @@
     const whereUsed = document.title || location.pathname;
     const dateStr = new Date().toISOString().slice(0, 10);
     const out = [];
+    const pageKey = topicKeyFromViewUrl(brightspaceUrl) || '';
+    const occs = {};
     collectImagesDeep(document).forEach(img => {
       const src = img.getAttribute('src') || '';
       const filename = (src.split('/').pop() || src).split('?')[0];
+      const occ = occs[filename] = (occs[filename] == null ? 0 : occs[filename] + 1);
       const fig = img.closest('figure') || img.closest('.figure-wrapper');
       const capEl = fig && fig.querySelector('figcaption');
       const o = classifyImageOrigin(img);
-      out.push({ date: dateStr, whereUsed, image: filename, sourceUrl: o.sourceUrl || '', action: o.action || '', basis: o.label, attribution: capEl ? capEl.textContent.trim() : '', changed: o.changed, flags: o.flags.map(f => f.msg).join(' | '), pageUrl, brightspaceUrl });
+      out.push({ date: dateStr, whereUsed, image: filename, sourceUrl: o.sourceUrl || '', action: o.action || '', basis: o.label, attribution: capEl ? capEl.textContent.trim() : '', changed: o.changed, flags: o.flags.map(f => f.msg).join(' | '), pageUrl, brightspaceUrl, pageKey, occ });
     });
     return out;
   }
@@ -1987,7 +2118,7 @@
 
   // ─── EXPORT ───────────────────────────────────────────────────────────
   const API = {
-    version: '1.0.7',
+    version: '1.1.0',
     config: CFG,
 
     // generic
@@ -2017,6 +2148,7 @@
     // copyright / h5p
     collectImagesDeep, findImagePathsInH5PJson, scanH5PIframeForCopyright, scanImagesForCopyright, requiredAction, checkSourceLink,
     classifyImageOrigin,
+    loadIssues, saveIssues, scanPageIssues, syncPageIssues, parseCsv, importAuditCsv, imageFileName,
 
     // ui
     createDockedShell,
