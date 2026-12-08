@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.4.3
+// @version      10.4.4
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -270,10 +270,61 @@
       const saveBtn = findSaveButton();
       if (!saveBtn) { toast('Save button not found', 'error'); reset(); return; }
       btn.textContent = '⏳ Saving…';
+      const done = watchSave();
       saveBtn.click();
-      await new Promise(r => setTimeout(r, 2000));
+      const res = await done;
+      if (!res.ok) {
+        toast(res.reason, 'error');
+        reset();
+        return;
+      }
 
       location.href = nextUrl;
+    }
+
+    // Completion signal: track non-GET requests (page fetch + XHR) made after the
+    // Save click. Save is done once at least one write has started, every write
+    // has finished OK, and nothing new has started for QUIET_MS.
+    const pw = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+    const tracker = { pending: 0, started: 0, failed: 0, lastEnd: 0, on: false };
+    const isWrite = m => !/^(GET|HEAD|OPTIONS)$/i.test(m || 'GET');
+    function begin() { if (!tracker.on) return false; tracker.pending++; tracker.started++; return true; }
+    function end(ok) { tracker.pending--; if (!ok) tracker.failed++; tracker.lastEnd = Date.now(); }
+    try {
+      const pf = pw.fetch;
+      pw.fetch = function (input, init) {
+        const method = (init && init.method) || (input && input.method) || 'GET';
+        if (!isWrite(method) || !begin()) return pf.apply(this, arguments);
+        return pf.apply(this, arguments).then(
+          r => { end(r.ok); return r; },
+          e => { end(false); throw e; }
+        );
+      };
+      const px = pw.XMLHttpRequest.prototype;
+      const po = px.open, ps = px.send;
+      px.open = function (m) { this.__bbWrite = isWrite(m); return po.apply(this, arguments); };
+      px.send = function () {
+        if (this.__bbWrite && begin()) {
+          this.addEventListener('loadend', () => end(this.status >= 200 && this.status < 400));
+        }
+        return ps.apply(this, arguments);
+      };
+    } catch (e) { dbg('Save & Next: request tracking unavailable', e); }
+
+    function watchSave() {
+      const QUIET_MS = 700, NO_REQUEST_MS = 8000, TIMEOUT_MS = 60000;
+      Object.assign(tracker, { pending: 0, started: 0, failed: 0, lastEnd: 0, on: true });
+      const t0 = Date.now();
+      return new Promise(resolve => {
+        const iv = setInterval(() => {
+          const now = Date.now();
+          const finish = r => { clearInterval(iv); tracker.on = false; resolve(r); };
+          if (tracker.failed) return finish({ ok: false, reason: 'Save failed, not moving on' });
+          if (tracker.started && !tracker.pending && now - tracker.lastEnd >= QUIET_MS) return finish({ ok: true });
+          if (!tracker.started && now - t0 > NO_REQUEST_MS) return finish({ ok: false, reason: 'No save detected after 8s, not moving on' });
+          if (now - t0 > TIMEOUT_MS) return finish({ ok: false, reason: 'Save still running after 60s, not moving on. Check it saved, then go next manually' });
+        }, 150);
+      });
     }
 
     // Prefetch the TOC on every edit page load (no-op while the cache is fresh)
