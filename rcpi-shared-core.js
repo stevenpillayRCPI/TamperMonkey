@@ -1,6 +1,6 @@
 /* =====================================================================
  * RCPI Toolkit — Shared Core
- * Version: 1.0.5
+ * Version: 1.0.7
  * ---------------------------------------------------------------------
  * Canonical detection rules + generic helpers used by BOTH the Block
  * Builder Edit Toolkit (edit mode) and the Brightspace Audit Toolkit
@@ -1105,7 +1105,7 @@
   // falling back to the whole figcaption). The lead-in verbs follow the
   // copyright checklist: "RCPI" (formerly "Image: RCPI") marks RCPI-made work; the other verbs
   // say whether a third-party image was reproduced, cropped or adapted.
-  //   kind: skip | rcpi | stock | thirdparty | creator | unrecognised | placeholder | missing | nofigure
+  //   kind: skip | rcpi | stock | thirdparty | creator | unrecognised | placeholder (placeholder image src) | needscaption | missing | nofigure
   //   sev : skip | ok | info | warn | err
   const ORIGIN_RE = {
     // New credit line is just "RCPI". "Image: RCPI" is still accepted during the transition.
@@ -1113,6 +1113,9 @@
     stock: /\blicen[cs]ed\s+via\b/i,
     third: /\b(reproduced|cropped|adapted)\s+from\b|\bdetail\s+from\b|\bpanel\s+[a-z0-9]+\s+from\b|\bdata\s+from\b|\breproduced\s+with\s+permission\b|\bcopied\s+under\s+icla\b|\bcreative\s+commons\b|\bcc[\s-]?(by|0)\b|\bpublic\s+domain\b|\bopen\s+government\s+licen[cs]e\b|\bcreated\s+with\s+biorender\b|\blicen[cs]ed\s+under\b|©/i,
     creator: /\b(image|photo)\s*:/i,
+    rcpiTail: /(?:^|\s)rcpi\.?\s*$/i,
+    legacyRcpi: /\bimage:\s*rcpi\b/i,
+    placeholderSrc: /placehold\.(?:co|it)\b|placeholder\.com\b|dummyimage\.com\b|placekitten\.com\b|picsum\.photos\b|via\.placeholder\b/i,
     placeholder: /^\s*(licen[cs]e\s*\/\s*attribution)?\s*$/i,
     retired: /\bimage\s+source\s*:/i,
     courtesy: /\bcourtesy\s+of\b/i,
@@ -1122,37 +1125,61 @@
     ccVersion: /\b[1-4]\.\d\b/,
   };
 
+  // textContent glues lines together across <br> ("WheelReproduced from"), which breaks \b word matching.
+  // Reads a clone with <br> as spaces and the screen-reader-only "(opens in a new tab)" notes removed.
+  function _readableText(el) {
+    if (!el) return '';
+    const c = el.cloneNode(true);
+    c.querySelectorAll('br').forEach(b => b.replaceWith(' '));
+    c.querySelectorAll('.visually-hidden').forEach(n => n.remove());
+    return c.textContent || '';
+  }
+
   function _norm(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
 
   function classifyImageOrigin(img) {
     const out = { kind: 'missing', label: 'No source line', sev: 'err', text: '', changed: '', flags: [], sourceUrl: '', action: '' };
     if (!img) return out;
     const fig = img.closest('figure') || img.closest('.figure-wrapper');
+    // Decorative only when explicitly marked with the class. alt="" alone is not reliable (often accidental).
     const decorative = img.classList.contains('decorative')
-      || !!(fig && fig.classList && fig.classList.contains('decorative'))
-      || img.getAttribute('alt') === '';
+      || !!(fig && fig.classList && fig.classList.contains('decorative'));
     if (decorative) { out.kind = 'skip'; out.label = 'Decorative'; out.sev = 'skip'; out.action = requiredAction(out); return out; }
+    if (img.getAttribute('alt') === '') out.flags.push({ sev: 'warn', msg: 'Empty alt text but not marked decorative. Add alt text, or mark the image as decorative.' });
+    if (ORIGIN_RE.placeholderSrc.test(img.getAttribute('src') || img.src || '')) {
+      out.kind = 'placeholder'; out.label = 'Placeholder image'; out.sev = 'err'; out.action = requiredAction(out); return out;
+    }
     if (!fig) { out.kind = 'nofigure'; out.label = 'No figure or caption'; out.sev = 'err'; out.action = requiredAction(out); return out; }
 
     const cap = fig.querySelector('figcaption');
     const lic = cap && cap.querySelector('.image-license');
-    const licText = _norm(lic && lic.textContent);
-    const capText = _norm(cap && cap.textContent);
+    const licText = _norm(_readableText(lic));
+    const capText = _norm(_readableText(cap));
     const hasLicSpan = !!lic;
-    const text = (hasLicSpan && !ORIGIN_RE.placeholder.test(licText)) ? licText : capText;
+    // .image-license is often deleted or left empty by accident, so it is a hint, not a requirement:
+    // when it is empty or boilerplate, read the whole caption (boilerplate removed) instead.
+    const licEmpty = hasLicSpan && ORIGIN_RE.placeholder.test(licText);
+    const capClean = _norm(capText.replace(/licen[cs]e\s*\/\s*attribution/ig, ''));
+    const text = (hasLicSpan && !licEmpty) ? licText : capClean;
     out.text = text;
-    out.sourceUrl = captionSourceUrl(lic || cap);
+    out.sourceUrl = captionSourceUrl((hasLicSpan && !licEmpty) ? lic : cap);
 
-    if (hasLicSpan && ORIGIN_RE.placeholder.test(licText)) {
-      out.kind = 'placeholder'; out.label = 'Placeholder'; out.sev = 'err';
+    if (!text && !hasLicSpan) {
+      out.kind = 'missing'; out.label = 'No source line'; out.sev = 'err';
+    } else if (!text && licEmpty) {
+      out.kind = 'needscaption'; out.label = 'Needs caption / licence'; out.sev = 'err';
     } else if (ORIGIN_RE.rcpi.test(text)) {
       out.kind = 'rcpi'; out.label = 'RCPI-made'; out.sev = 'ok';
     } else if (ORIGIN_RE.stock.test(text)) {
       out.kind = 'stock'; out.label = 'Stock'; out.sev = 'info';
     } else if (ORIGIN_RE.third.test(text)) {
       out.kind = 'thirdparty'; out.label = 'Third party'; out.sev = 'warn';
+    } else if (ORIGIN_RE.rcpiTail.test(text)) {
+      out.kind = 'rcpi'; out.label = 'RCPI-made'; out.sev = 'ok';
     } else if (ORIGIN_RE.creator.test(text)) {
       out.kind = 'creator'; out.label = 'Creator named'; out.sev = 'warn';
+    } else if (licEmpty) {
+      out.kind = 'needscaption'; out.label = 'Needs caption / licence'; out.sev = 'err';
     } else if (hasLicSpan) {
       out.kind = 'unrecognised'; out.label = 'Unrecognised'; out.sev = 'warn';
     } else {
@@ -1164,6 +1191,8 @@
     else if (/\badapted\s+from\b/i.test(text)) out.changed = 'Yes';
 
     // Wording lint (applies whenever there is caption text to read).
+    if (out.kind === 'rcpi' && ORIGIN_RE.legacyRcpi.test(text)) out.flags.push({ sev: 'warn', msg: 'Credit line should be just "RCPI", not "Image: RCPI".' });
+    if (out.kind === 'creator') out.flags.push({ sev: 'warn', msg: 'For consistency, use "Reproduced with permission from ..." (if permission was given) or the verb that matches the source.' });
     if (ORIGIN_RE.retired.test(text)) out.flags.push({ sev: 'warn', msg: '"Image source:" is retired. Use "Reproduced from:" or the verb that matches what changed.' });
     if (ORIGIN_RE.courtesy.test(text)) out.flags.push({ sev: 'warn', msg: '"Courtesy of" implies permission was granted. Use it only if it was; otherwise use "Reproduced from:".' });
     if (ORIGIN_RE.alters.test(text) && ORIGIN_RE.nd.test(text)) out.flags.push({ sev: 'err', msg: 'Altered image under an ND licence ("Adapted from", "Cropped from", "Detail from" or "Panel from"). ND allows the whole image, unchanged, only.' });
@@ -1192,7 +1221,8 @@
       case 'skip': return 'NONE (decorative)';
       case 'rcpi': return 'NO LOG NEEDED (if staff-made or assignment clause in place)';
       case 'stock': return 'NO LOG NEEDED (stock library terms; log is per project)';
-      case 'placeholder': case 'missing': case 'nofigure': return 'ADD SOURCE LINE';
+      case 'placeholder': return 'REPLACE PLACEHOLDER IMAGE';
+      case 'needscaption': case 'missing': case 'nofigure': return 'ADD SOURCE LINE';
       case 'creator': case 'unrecognised': return 'FIND AND CHECK ORIGINAL SOURCE';
       case 'thirdparty': {
         const t = o.text || '';
@@ -1957,7 +1987,7 @@
 
   // ─── EXPORT ───────────────────────────────────────────────────────────
   const API = {
-    version: '1.0.5',
+    version: '1.0.7',
     config: CFG,
 
     // generic

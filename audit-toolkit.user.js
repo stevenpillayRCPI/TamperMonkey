@@ -3,7 +3,7 @@
 // @namespace    rcpi-content-audit
 // @description  View-mode content audit: WCAG a11y report, broken link/image checker, URL lint, DOI/PMID citation report, copyright/H5P image audit. Read-only — this script never writes to page or editor content; see the Edit Toolkit for fixes.
 // @match        https://brightspace.rcpi.ie/*
-// @version      5.0.9
+// @version      5.0.11
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/audit-toolkit.user.js
@@ -709,7 +709,7 @@
     }
     const rows = collectOriginRows();
     const kinds = [['rcpi', 'RCPI-made', 'ok'], ['stock', 'Stock', 'info'], ['thirdparty', 'Third party', 'warn'], ['creator', 'Creator named', 'warn'],
-      ['unrecognised', 'Unrecognised', 'warn'], ['placeholder', 'Placeholder', 'err'], ['missing', 'No source line', 'err'], ['nofigure', 'No figure', 'err']];
+      ['unrecognised', 'Unrecognised', 'warn'], ['placeholder', 'Placeholder image', 'err'], ['needscaption', 'Needs caption / licence', 'err'], ['missing', 'No source line', 'err'], ['nofigure', 'No figure', 'err']];
     const counts = {};
     rows.forEach(r => { counts[r.o.kind] = (counts[r.o.kind] || 0) + 1; });
     const attention = rows.filter(r => r.o.sev === 'err' || r.o.sev === 'warn' || r.o.flags.length);
