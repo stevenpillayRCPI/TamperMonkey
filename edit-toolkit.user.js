@@ -5,7 +5,7 @@
 // @match        https://brightspace.rcpi.ie/d2l/le/lessons/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lms/content/*/edit/*
 // @match        https://brightspace.rcpi.ie/d2l/lp/manageFiles/*
-// @version      10.4.4
+// @version      10.4.5
 // @require      https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/rcpi-shared-core.js
 // @updateURL    https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
 // @downloadURL  https://raw.githubusercontent.com/stevenpillayRCPI/TamperMonkey/refs/heads/main/edit-toolkit.user.js
@@ -1728,6 +1728,28 @@
             w.className = 'table-responsive';
             t.parentNode.insertBefore(w, t);
             w.appendChild(t);
+          })
+        });
+      }
+    }
+
+    // 22. Header images are always decorative: .header-image-wrapper and its img
+    //     both get class "decorative", and the img gets alt="".
+    {
+      const wrappers = [...body.querySelectorAll('.header-image-wrapper')];
+      const needs = wrappers.filter(w => {
+        const img = w.querySelector('img');
+        return !w.classList.contains('decorative') ||
+          (img && (!img.classList.contains('decorative') || img.getAttribute('alt') !== ''));
+      });
+      if (needs.length) {
+        fixes.push({
+          id: fid(), category: 'Accessibility',
+          label: `Mark ${needs.length} header image(s) as decorative`,
+          apply: () => needs.forEach(w => {
+            w.classList.add('decorative');
+            const img = w.querySelector('img');
+            if (img) { img.classList.add('decorative'); img.setAttribute('alt', ''); }
           })
         });
       }
